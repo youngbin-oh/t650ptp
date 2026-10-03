@@ -20,6 +20,11 @@ Logitech T650 ──RF──> Unifying 수신기 ──USB──> T650Ptp.dll (U
 
 ## 사전 조건
 
+- **T650을 Unifying 수신기에 페어링**해 둘 것 (Logitech Unifying Software로).
+  드라이버는 수신기 안의 페어링된 디바이스에 HID++로 접근한다.
+- **빌드 환경**: EWDK ISO를 `tools\ewdk.iso`에 두면 `build.ps1`이 자동
+  마운트한다 (또는 `.\build.ps1 -EwdkIso D:\path\to.iso`).
+  설치된 WDK+VS가 있으면 `build.cmd`로 바로 빌드해도 된다.
 - **Secure Boot 유지 가능** (검증됨). UMDF 드라이버라 커널 코드 무결성
   검사 대상이 아니며, 자체 서명 인증서를 Root+TrustedPublisher에 넣으면
   Secure Boot ON 상태에서도 패키지가 설치/로드된다.
@@ -30,9 +35,20 @@ Logitech T650 ──RF──> Unifying 수신기 ──USB──> T650Ptp.dll (U
 
 ```powershell
 # 관리자 PowerShell
-.\build.ps1            # EWDK ISO 마운트 → msbuild → inf2cat → signtool
+.\build.ps1            # EWDK 마운트 → msbuild → inf2cat → signtool → dist\
 .\install.ps1          # cert 신뢰 + pnputil + 장치노드 생성
 ```
+
+`build.ps1`이 `T650PtpTest` 자체서명 코드서명 인증서가 없으면 자동 생성해
+`dist\T650PtpTest.cer`로 내보내고, `install.ps1`이 이를 신뢰 저장소에 넣는다.
+
+## 설치 후 주의 — 레거시 입력 경로 비활성화
+
+T650의 cooked HID 인터페이스(수신기의 MI_01)가 켜져 있으면 Windows에
+입력이 **이중으로** 들어가 탭/드래그가 망가진다. 장치 관리자에서
+수신기의 HID-compliant 마우스/터치패드 인터페이스를 찾아 사용 안 함으로
+바꾼다. 이 드라이버의 가상 장치(`T650 Precision Touchpad`)가 유일한
+입력 경로가 되어야 정상 동작한다.
 
 ## 검증
 
