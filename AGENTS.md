@@ -1,0 +1,99 @@
+# T650Ptp — Logitech T650 as a Windows Precision Touchpad
+
+## Goal
+Make a Logitech T650 (connected via Unifying receiver VID_046D&PID_C52B)
+appear to Windows 11 as a native Precision Touchpad (like the ERGO/Alps
+VID_044E&PID_1218 reference device), with cursor + multi-touch + gestures.
+
+## Architecture
+`driver/` = UMDF 2 HID miniport (single DLL, no separate service):
+- Presents a PTP HID report descriptor (5 contacts + config + vendor TLC)
+- Talks HID++ over the receiver's DJ collections in user mode
+- Converts T650 raw frames (feature 0x6100, index 0x0F on this unit)
+  into PTP input reports
+- Vendor collection (0xFF42, RID 6) accepts injected reports for testing
+  (`probe/feeder.py`)
+
+## Key protocol facts (verified by probe/hidpp.py + capture.py)
+- Receiver splits channels by report size:
+  MI_02 Col01 = 7B short (RAP, id 0x10); Col02 = 20B long (FAP, 0x11);
+  Col03 = 32B vlong (0x12)
+- T650 at paired-device index 4, "Rechargeable Touchpad T650", HID++ 2.0
+- Raw info: 2832x2364 @600dpi, maxcontacts=10, origin=lower-left (flip Y)
+- Enable: FAP feat 0x0F func 0x02 param 0x05 (raw on + enhanced)
+- Frame: two 7B finger records + flags; finger id = nibble of b[6],
+  status = b[2]>>6, X = ((b0&0x3F)<<8)|b1, Y = ((b2&0x3F)<<8)|b3
+
+## Files
+- driver/descriptor.h  - PTP report descriptor (MS sample-derived)
+- driver/device.c      - WDF entry, IOCTL dispatch, report plumbing
+- driver/hidpp.c       - receiver channels, transactions, frame decode
+- driver/util.c        - HID_XFER_PACKET helpers (MS vhidmini2 sample)
+- driver/T650Ptp.inx   - root-enumerated HIDClass UMDF driver INF
+- driver/T650Ptp.vcxproj - WindowsUserModeDriver10.0 project (x64)
+- probe/hidpp.py, capture.py - validated Python protocol reference
+- probe/feeder.py      - vendor-TLC injector (test cursor without T650)
+- build.ps1            - mounts EWDK, msbuild, inf2cat, self-sign
+- install.ps1          - trusts cert, pnputil add-driver/add-device
+- uninstall.ps1        - removes device node + driver package
+
+## Build prerequisites
+- EWDK ISO at tools/ewdk.iso (auto-download; ~19.8 GB)
+- OR: VS Build Tools + SDK + WDK
+
+## Install notes (VERIFIED on this machine)
+- Secure Boot ON + self-signed cert in LocalMachine Root+TrustedPublisher
+  is SUFFICIENT: UMDF dll is not covered by kernel CI; package installed
+  and loaded with SB on, no testsigning. -TestSigning flag kept as fallback.
+- Root devnode: SetupDiCreateDeviceInfo needs the instance name "T650Ptp"
+  (NOT "root\T650Ptp" -> ERROR_INVALID_HWID) + DICD_GENERATE_ID, then
+  SetDeviceRegistryProperty HARDWAREID "root\T650Ptp", SetSelectedDevice,
+  DIF_REGISTERDEVICE, UpdateDriverForPlugAndPlayDevices.
+- LocalService CAN open the receiver's vendor collections (verified).
+  MI_00 keyboard and MI_01/col01 collections deny access (err 5) — expected,
+  unused. DJ channels live on MI_02 col01/02/03.
+- Device paths are lowercase: match vid/pid case-insensitively (StrStrIW).
+- Sleeping T650 needs ping timeout ~2.5s (1.2s too short -> init loop).
+
+## Known risks / open questions
+- Real-finger frames unverified (no physical touch during bring-up).
+  Watch driver.log "frame #" lines while touching.
+- wudfhost runs as LocalService; receiver access verified.
+- T650 raw reports carry 2 finger records per packet; frames may need
+  reassembly across packets (EndOfFrame flag, finger_count in byte 15).
+- PTP certification blob (RID_PTPHQA) is returned as zeros; functional
+  PTP works without it, HLK certification would not.
+- Linux hid-logitech-hidpp.c was used as protocol reference only (GPL);
+  this driver is a fresh implementation.
+
+## WORKING STATE (v1.0.0.13, 2026-10-03)
+All verified on the physical T650: 1-finger move/tap/double-tap/
+double-tap-drag/continuous drag, 2-finger scroll + right-click tap,
+3/4-finger taps + swipes (Task View etc.), physical clickpad button.
+
+Key lessons from the tap/drag saga:
+- Descriptor contact layout MUST be 9B records
+  (flags u8 | ContactID u32 | X u16 | Y u16) - packed conf|tip|id bytes
+  parse legally but Windows' gesture engine drops them silently.
+- Logical/physical ranges must match real geometry (2832x2364 @600dpi)
+  or the pointer scale is ~12x too small.
+- Windows merges a re-down of the SAME Contact Identifier into the old
+  contact -> cursor jumps, taps never count. Always issue a FRESH
+  Contact Identifier per new physical touch (nextCid++).
+- T650 trickles empty frames after the last lift; each one used to
+  drain a hold slot -> releases arrived 300-500ms late -> taps died.
+  Count==0 frames release ALL slots immediately; hold grace (1 frame)
+  applies only to partial-contact flicker.
+- ContactCount includes the one-shot tip=0 release records for that
+  frame (documented release edge), then contacts drop out next frame.
+- Release watchdog: 15ms poll / 25ms silence -> synthetic all-up.
+- Detecting synthesized clicks: WH_MOUSE_LL and fast GetAsyncKeyState
+  polling are unreliable; deliver to a real window and watch
+  WM_LBUTTONDOWN/UP/DBLCLK.
+- Two taps <~200ms apart can be swallowed by Windows' click synthesis;
+  natural double-taps (~250ms+) work.
+- Injection path (RID_VENDOR report 0x01) pushes raw PTP input reports
+  straight into the FIFO - bypasses BuildPtpReport contact tracking.
+
+PTPHQA blob is the fakebob/Apple reference blob (functional, not a real
+cert). Package is locally test-signed, not Microsoft-attested.

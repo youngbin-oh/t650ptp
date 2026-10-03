@@ -1,0 +1,91 @@
+;/*++
+;
+;  T650Ptp.inf
+;
+;  UMDF 2 HID miniport exposing a Precision Touchpad for a Logitech T650
+;  attached through a Unifying (DJ) receiver.
+;
+;  Install (elevated):
+;    devcon.exe install T650Ptp.inf root\T650Ptp
+;  or
+;    pnputil /add-driver T650Ptp.inf ; pnputil /add-device root\T650Ptp
+;
+;  This INF depends on MsHidUmdf.inf (Windows build 22000+).
+;
+;--*/
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=HIDClass
+ClassGuid={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider=%ProviderString%
+DriverVer=10/03/2026,1.0.0.2
+CatalogFile=T650Ptp.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1=%Disk_Description%,,,
+
+[SourceDisksFiles]
+T650Ptp.dll=1
+
+; ================= Device section =====================
+
+[Manufacturer]
+%ManufacturerString%=T650Dev, NT$ARCH$.10.0...22000
+
+[T650Dev.NT$ARCH$.10.0...22000]
+%DeviceDesc%=T650Ptp, root\T650Ptp
+
+[T650Ptp.NT]
+CopyFiles=UMDriverCopy
+Include=MsHidUmdf.inf
+Needs=MsHidUmdf.NT
+Include=WUDFRD.inf
+Needs=WUDFRD_LowerFilter.NT
+
+[T650Ptp.NT.hw]
+Include=MsHidUmdf.inf
+Needs=MsHidUmdf.NT.hw
+Include=WUDFRD.inf
+Needs=WUDFRD_LowerFilter.NT.hw
+
+[T650Ptp.NT.Services]
+Include=MsHidUmdf.inf
+Needs=MsHidUmdf.NT.Services
+Include=WUDFRD.inf
+Needs=WUDFRD_LowerFilter.NT.Services
+
+[T650Ptp.NT.Filters]
+Include=WUDFRD.inf
+Needs=WUDFRD_LowerFilter.NT.Filters
+
+[T650Ptp.NT.Wdf]
+UmdfService="T650Ptp", T650Ptp_Install
+UmdfServiceOrder=T650Ptp
+UmdfKernelModeClientPolicy=AllowKernelModeClients
+UmdfFileObjectPolicy=AllowNullAndUnknownFileObjects
+UmdfMethodNeitherAction=Copy
+UmdfFsContextUsePolicy=CanUseFsContext2
+
+[T650Ptp_Install]
+UmdfLibraryVersion=$UMDFVERSION$
+ServiceBinary="%13%\T650Ptp.dll"
+
+; ================= copy files =====================
+
+[UMDriverCopy]
+T650Ptp.dll
+
+;---------------------------------------------------------------;
+
+[Strings]
+ProviderString     ="T650 Precision Touchpad project"
+ManufacturerString ="T650Ptp"
+ClassName          ="HIDClass"
+Disk_Description   ="T650 Precision Touchpad Installation Disk"
+DeviceDesc         ="T650 Precision Touchpad"
+WudfRdDisplayName  ="Windows Driver Foundation - User-mode Driver Framework Reflector"

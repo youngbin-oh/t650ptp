@@ -1,0 +1,28 @@
+# Build outputs
+driver/x64/
+driver/Debug/
+driver/Release/
+dist/
+*.dll
+*.cat
+*.cer
+*.obj
+*.lib
+*.exp
+*.pdb
+
+# Toolchain (EWDK ISO ~19GB)
+tools/
+
+# Debug artifacts
+*.etl
+*.xml
+screen*.png
+*.log
+tmp/
+.vs/
+*.user
+
+# Python
+__pycache__/
+*.pyc
