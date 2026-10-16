@@ -39,9 +39,8 @@ def load_bytes():
     return out
 
 
-RIDS = {"RID_TOUCH_INPUT": 1, "RID_MAXCOUNT": 2, "RPT_UNUSED": 0,
-        "RID_PTPHQA": 3, "RID_INPUTMODE": 4, "RID_SWITCHES": 5,
-        "RID_VENDOR": 6}
+RIDS = {"RID_TOUCH_INPUT": 5, "RID_INPUTMODE": 4, "RID_SWITCHES": 6,
+        "RID_MAXCOUNT": 7, "RID_PTPHQA": 8, "RID_VENDOR": 9}
 
 # expand FINGER_COLLECTION macro from header: lines between the
 # "#define FINGER_COLLECTION" line and the first bare "0xC0" item
@@ -136,10 +135,11 @@ def main():
                 errors.append(f"rid {rid} {k} not byte-aligned ({bits} bits)")
             print(f"  rid {rid} {k}: {bits} bits = {bits // 8}B (+id)")
 
-    # expectations
-    exp = {(1, "INPUT"): 29, (2, "FEATURE"): 1, (3, "FEATURE"): 256,
-           (4, "FEATURE"): 1, (5, "FEATURE"): 1,
-           (6, "OUTPUT"): 63, (6, "FEATURE"): 63, (7, "INPUT"): 3}
+    # expectations (current descriptor: rid5 input 5x9B+scantime+count+btn,
+    # rid4/6/7/8 features, rid9 vendor output+feature)
+    exp = {(5, "INPUT"): 49, (7, "FEATURE"): 2, (8, "FEATURE"): 256,
+           (4, "FEATURE"): 1, (6, "FEATURE"): 1,
+           (9, "OUTPUT"): 63, (9, "FEATURE"): 63}
     for (rid, k), want in exp.items():
         got = sizes.get(rid, {}).get(k, 0) // 8
         status = "OK" if got == want else "MISMATCH"

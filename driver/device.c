@@ -66,16 +66,19 @@ BuildPtpReport(_In_ PDEVICE_CONTEXT ctx,
 {
     UCHAR buf[PTP_INPUT_REPORT_LEN];
     static UCHAR  slotOwner[PTP_MAX_CONTACTS];  /* finger id per slot, 0=free */
-    static UCHAR  slotHold[PTP_MAX_CONTACTS];   /* frames to hold a vanished fid */
+    static UCHAR  slotHold[PTP_MAX_CONTACTS];   /* releasable flag for a vanished fid */
     static USHORT slotX[PTP_MAX_CONTACTS], slotY[PTP_MAX_CONTACTS];
     static ULONG  slotCid[PTP_MAX_CONTACTS];    /* reported Contact Identifier */
     static ULONG  nextCid = 1;                  /* fresh id per new contact */
+    static DWORD  slotSeenTick[PTP_MAX_CONTACTS]; /* GetTickCount of last frame containing the fid */
     UCHAR seen[PTP_MAX_CONTACTS] = {0};
     UCHAR i, active = 0, out = 0;
     int s;
     USHORT scanTime;
+    DWORD now = GetTickCount();
 
 #define SLOT_HOLD_FRAMES 1
+#define SLOT_GRACE_MS    40   /* absent <40ms = flicker, not a lift */
 
     /* assign/keep a stable slot per finger id */
     for (i = 0; i < Count; i++) {
@@ -99,16 +102,19 @@ BuildPtpReport(_In_ PDEVICE_CONTEXT ctx,
         if (s < PTP_MAX_CONTACTS) {
             seen[s] = 1;
             slotHold[s] = SLOT_HOLD_FRAMES;
+            slotSeenTick[s] = now;
         }
     }
 
-    /* A frame reporting zero contacts means a real all-up: the pad keeps
-     * trickling empty packets after the last lift, and letting each one
-     * drain the hold counter delays the release by hundreds of ms, which
-     * kills tap/double-tap detection. Release immediately instead. */
-    if (Count == 0)
-        for (s = 0; s < PTP_MAX_CONTACTS; s++)
-            slotHold[s] = 0;
+    /* Release is time-based: the pad sporadically emits fingerless or
+     * all-invalid packets mid-drag (cursor jumps/gesture resets if those
+     * release the contacts), AND trickles empty packets for hundreds of
+     * ms after a real lift (a hold counter drained per packet delays the
+     * release and kills tap detection). A slot absent for less than
+     * SLOT_GRACE_MS keeps reporting tip-down at its last coords; only
+     * sustained absence counts as a lift. This single gate covers
+     * Count==0 trickle frames, mid-drag flicker, and watchdog-synthesized
+     * empty frames after RF gaps alike. */
 
     memset(buf, 0, sizeof(buf));
     buf[0] = RID_TOUCH_INPUT;
@@ -143,18 +149,22 @@ BuildPtpReport(_In_ PDEVICE_CONTEXT ctx,
                         break;
                     }
                 }
-            } else if (slotHold[s] > 0) {
-                /* briefly absent (edge flicker): keep it down at last
-                 * coords so the id survives and gestures do not reset */
-                slotHold[s]--;
-                p = buf + 1 + out * PTP_CONTACT_LEN;
-                p[0] = 0x03;
-                *(ULONG *)(p + 1) = slotCid[s];
-                p[5] = (UCHAR)(slotX[s] & 0xFF);
-                p[6] = (UCHAR)(slotX[s] >> 8);
-                p[7] = (UCHAR)(slotY[s] & 0xFF);
-                p[8] = (UCHAR)(slotY[s] >> 8);
-                out++; active++;
+            } else {
+                /* absent this frame */
+                if (slotHold[s] > 0 && now - slotSeenTick[s] < SLOT_GRACE_MS) {
+                    /* grace window: keep it down at last coords so the
+                     * id survives and gestures do not reset */
+                    p = buf + 1 + out * PTP_CONTACT_LEN;
+                    p[0] = 0x03;
+                    *(ULONG *)(p + 1) = slotCid[s];
+                    p[5] = (UCHAR)(slotX[s] & 0xFF);
+                    p[6] = (UCHAR)(slotX[s] >> 8);
+                    p[7] = (UCHAR)(slotY[s] & 0xFF);
+                    p[8] = (UCHAR)(slotY[s] >> 8);
+                    out++; active++;
+                } else {
+                    slotHold[s] = 0;   /* sustained absence = real lift */
+                }
             }
         }
         /* one-shot release records for slots that just expired */
@@ -174,12 +184,12 @@ BuildPtpReport(_In_ PDEVICE_CONTEXT ctx,
     }
 
     {
-        LARGE_INTEGER now;
-        QueryPerformanceCounter(&now);
+        LARGE_INTEGER qpc;
+        QueryPerformanceCounter(&qpc);
         if (ctx->PerfFreq.QuadPart == 0)
             QueryPerformanceFrequency(&ctx->PerfFreq);
         if (ctx->PerfFreq.QuadPart)
-            scanTime = (USHORT)((now.QuadPart * 10000 /
+            scanTime = (USHORT)((qpc.QuadPart * 10000 /
                                  ctx->PerfFreq.QuadPart) & 0xFFFF);
         else
             scanTime = 0;
@@ -357,6 +367,11 @@ FillVendorStatus(_In_ PDEVICE_CONTEXT ctx, _Out_writes_(64) UCHAR *buf)
     buf[1] = (UCHAR)ctx->Connected;      /* 0/1 */
     buf[2] = 0x02;                       /* state: 2 = streaming-ready */
     memcpy(buf + 4, "T650PTP", 7);
+    /* [16..47] = active receiver instance key (UTF-16), e.g.
+     * "7&2641d9f8&1" - lets the installer find WHICH Unifying dongle
+     * owns the T650 so only that one's cooked interface is disabled */
+    if (ctx->Engine)
+        HidppEngineActiveReceiverKey(ctx->Engine, (WCHAR *)(buf + 16), 16);
 }
 
 /* PTP HQA certification blob - required by Windows to grant the device

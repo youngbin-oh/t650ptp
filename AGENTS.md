@@ -54,6 +54,18 @@ VID_044E&PID_1218 reference device), with cursor + multi-touch + gestures.
   unused. DJ channels live on MI_02 col01/02/03.
 - Device paths are lowercase: match vid/pid case-insensitively (StrStrIW).
 - Sleeping T650 needs ping timeout ~2.5s (1.2s too short -> init loop).
+- Multiple Unifying receivers: DJ channels are grouped per receiver by the
+  mi_02 instance string (ReceiverKeyFromPath, between 2nd/3rd '#' in the
+  device path). FindTouchpad scans ALL receivers; the one answering ping
+  with FEAT_TOUCHPAD_RAW becomes ActiveReceiver and all transactions are
+  scoped to it. First-receiver-wins was the v1.0.0.16 bug.
+- Vendor status report (RID 9, 64B) exposes the active receiver key as
+  UTF-16 at offset 16 -> install.ps1 maps it via the mi_02 devnode's
+  parent USB composite to disable ONLY that dongle's MI_01 cooked
+  interface. Never disable MI_01 of other receivers.
+- install.ps1 must not create a second ROOT\T650PTP node - duplicates
+  each bind a driver instance that races on the receiver channels.
+  Always check for an existing node first; extras are removed.
 
 ## Known risks / open questions
 - Real-finger frames unverified (no physical touch during bring-up).

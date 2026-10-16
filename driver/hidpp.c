@@ -22,6 +22,7 @@
 #define DJ_PID        0xC52B
 #define DJ_USAGE_PAGE 0xFF00
 #define MAX_CHANNELS  8
+#define MAX_RECEIVERS 4
 
 typedef enum { CH_NONE = 0, CH_SHORT, CH_LONG, CH_VLONG } CH_KIND;
 
@@ -33,6 +34,7 @@ typedef struct _DJ_CHANNEL {
     DWORD      ReportLen;
     CH_KIND    Kind;
     DWORD      Index;
+    UCHAR      Receiver;  /* index into ReceiverKey[] - which physical dongle */
 } DJ_CHANNEL, *PDJ_CHANNEL;
 
 typedef struct _READER_ARG {
@@ -53,6 +55,10 @@ struct _HIDPP_ENGINE {
 
     DJ_CHANNEL Channels[MAX_CHANNELS];
     ULONG ChannelCount;
+    WCHAR  ReceiverKey[MAX_RECEIVERS][160];
+    ULONG  ReceiverCount;
+    int    ActiveReceiver;   /* receiver index the T650 is paired to, -1 none */
+    int    PendingRx;        /* receiver a Transact reply is expected on */
 
     /* synchronous command machinery (init-time only) */
     CRITICAL_SECTION CmdLock;
@@ -116,6 +122,40 @@ ClassifyChannel(HANDLE h)
     return k;
 }
 
+/*
+ * Receiver identity = the device instance segment of the path, minus the
+ * per-collection "&NNNN" suffix:
+ *   \\?\HID#VID_046D&PID_C52B&MI_02&Col01#7&2641d9f8&1&0000#{guid}
+ *                                        ^-- "7&2641d9f8&1"
+ * All ColNN collections of one physical dongle share that prefix; a second
+ * dongle gets a different instance id. Returns "" on parse failure.
+ */
+static VOID
+ReceiverKeyFromPath(_In_ PCWSTR Path, _Out_writes_(OutLen) WCHAR *Out,
+                    _In_ DWORD OutLen)
+{
+    const WCHAR *seg, *end;
+    WCHAR tmp[160];
+    WCHAR *amp;
+    DWORD n;
+
+    Out[0] = 0;
+    seg = wcschr(Path, L'#');
+    if (!seg) return;
+    seg = wcschr(seg + 1, L'#');
+    if (!seg) return;
+    seg++;
+    end = wcschr(seg, L'#');
+    if (!end) return;
+    n = (DWORD)(end - seg);
+    if (!n || n >= (DWORD)(sizeof(tmp) / sizeof(tmp[0]))) return;
+    memcpy(tmp, seg, n * sizeof(WCHAR));
+    tmp[n] = 0;
+    amp = wcsrchr(tmp, L'&');      /* strip trailing &NNNN col index */
+    if (amp) *amp = 0;
+    lstrcpynW(Out, tmp, OutLen);
+}
+
 static NTSTATUS
 OpenReceivers(PHIDPP_ENGINE e)
 {
@@ -125,6 +165,8 @@ OpenReceivers(PHIDPP_ENGINE e)
     DWORD idx;
 
     e->ChannelCount = 0;
+    e->ReceiverCount = 0;
+    e->ActiveReceiver = -1;
     HidD_GetHidGuid(&hidGuid);
     devs = SetupDiGetClassDevsW(&hidGuid, NULL, NULL,
                                 DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
@@ -163,15 +205,28 @@ OpenReceivers(PHIDPP_ENGINE e)
         }
         k = ClassifyChannel(h);
         if (k != CH_NONE && e->ChannelCount < MAX_CHANNELS) {
-            PDJ_CHANNEL c = &e->Channels[e->ChannelCount];
+            WCHAR key[160];
+            ULONG rx;
+            PDJ_CHANNEL c;
+            ReceiverKeyFromPath(detail->DevicePath, key, 160);
+            for (rx = 0; rx < e->ReceiverCount; rx++)
+                if (wcscmp(key, e->ReceiverKey[rx]) == 0)
+                    break;
+            if (rx == e->ReceiverCount) {
+                if (rx >= MAX_RECEIVERS) { CloseHandle(h); LocalFree(detail); continue; }
+                lstrcpynW(e->ReceiverKey[rx], key, 160);
+                e->ReceiverCount++;
+            }
+            c = &e->Channels[e->ChannelCount];
             c->H = h;
             c->Kind = k;
             c->ReportLen = ReportLenFor(k);
             c->Index = e->ChannelCount;
+            c->Receiver = (UCHAR)rx;
             c->OvR.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
             c->OvW.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
             e->ChannelCount++;
-            LOG(L"DJ channel kind=%d %ls", k, detail->DevicePath);
+            LOG(L"DJ channel rx=%lu kind=%d %ls", rx, k, detail->DevicePath);
         } else {
             CloseHandle(h);
         }
@@ -204,14 +259,16 @@ CloseReceivers(PHIDPP_ENGINE e)
     e->ChannelCount = 0;
 }
 
+/* rx >= 0 selects one receiver's channel; rx < 0 = any receiver */
 static PDJ_CHANNEL
-ChannelFor(PHIDPP_ENGINE e, UCHAR reportId)
+ChannelFor(PHIDPP_ENGINE e, UCHAR reportId, int rx)
 {
     CH_KIND want = (reportId == HIDPP_RID_SHORT) ? CH_SHORT
                  : (reportId == HIDPP_RID_LONG) ? CH_LONG : CH_VLONG;
     ULONG i;
     for (i = 0; i < e->ChannelCount; i++)
-        if (e->Channels[i].Kind == want)
+        if (e->Channels[i].Kind == want &&
+            (rx < 0 || e->Channels[i].Receiver == (UCHAR)rx))
             return &e->Channels[i];
     return NULL;
 }
@@ -226,10 +283,10 @@ ChannelFor(PHIDPP_ENGINE e, UCHAR reportId)
  * negative on timeout/transport err, or -(hidpp errcode).
  */
 static int
-Transact(PHIDPP_ENGINE e, const UCHAR *buf, DWORD len,
+Transact(PHIDPP_ENGINE e, int rx, const UCHAR *buf, DWORD len,
          UCHAR *Resp, DWORD RespLen, DWORD timeoutMs)
 {
-    PDJ_CHANNEL ch = ChannelFor(e, buf[0]);
+    PDJ_CHANNEL ch = ChannelFor(e, buf[0], rx);
     HANDLE wait[2];
     DWORD wr;
     int ret;
@@ -241,6 +298,7 @@ Transact(PHIDPP_ENGINE e, const UCHAR *buf, DWORD len,
     e->ExpectKey[0] = buf[1];
     e->ExpectKey[1] = buf[2];
     e->ExpectKey[2] = buf[3];
+    e->PendingRx = rx;
     e->ResponseErr = -1;
     e->HavePending = TRUE;
     ResetEvent(e->CmdEvent);
@@ -281,9 +339,9 @@ Transact(PHIDPP_ENGINE e, const UCHAR *buf, DWORD len,
     return ret;
 }
 
-/* FAP call on long channel; resp points at whole report (id at [0]). */
+/* FAP call on the long channel of receiver rx; resp = whole report. */
 static int
-FapCall(PHIDPP_ENGINE e, UCHAR dev, UCHAR featIdx, UCHAR func,
+FapCall(PHIDPP_ENGINE e, int rx, UCHAR dev, UCHAR featIdx, UCHAR func,
         const UCHAR *params, UCHAR nparams, UCHAR *resp, DWORD respLen)
 {
     UCHAR buf[HIDPP_LONG_LEN] = {0};
@@ -293,16 +351,16 @@ FapCall(PHIDPP_ENGINE e, UCHAR dev, UCHAR featIdx, UCHAR func,
     buf[3] = (func << 4) | HIDPP_SW_ID;
     if (params && nparams)
         memcpy(buf + 4, params, min(nparams, (UCHAR)(HIDPP_LONG_LEN - 4)));
-    return Transact(e, buf, HIDPP_LONG_LEN, resp, respLen, 1500);
+    return Transact(e, rx, buf, HIDPP_LONG_LEN, resp, respLen, 1500);
 }
 
 /* bilingual ping (works for RAP receivers and FAP devices) */
 static int
-Ping(PHIDPP_ENGINE e, UCHAR dev, UCHAR *resp, DWORD respLen)
+Ping(PHIDPP_ENGINE e, int rx, UCHAR dev, UCHAR *resp, DWORD respLen)
 {
     UCHAR buf[HIDPP_SHORT_LEN] =
         { HIDPP_RID_SHORT, dev, 0x00, (UCHAR)(0x10 | HIDPP_SW_ID), 0, 0, 0x5A };
-    return Transact(e, buf, sizeof(buf), resp, respLen, 2500);
+    return Transact(e, rx, buf, sizeof(buf), resp, respLen, 2500);
 }
 
 /* ------------------------------------------------------------------ */
@@ -361,12 +419,17 @@ OnRawReport(PHIDPP_ENGINE e, const UCHAR *p16)
 }
 
 static VOID
-DispatchAsync(PHIDPP_ENGINE e, const UCHAR *r, DWORD len)
+DispatchAsync(PHIDPP_ENGINE e, PDJ_CHANNEL ch, const UCHAR *r, DWORD len)
 {
     static ULONG rpt;
     if (++rpt % 512 == 1)
         LOG(L"rx #%lu rid=%02x dev=%02x sub=%02x", rpt, r[0], r[1], r[2]);
     if (len < 4)
+        return;
+    /* once attached to one receiver, ignore traffic from other dongles -
+     * another receiver's DJ events/raw reports for the same dev index
+     * must not touch our pipeline */
+    if (e->ActiveReceiver >= 0 && ch->Receiver != (UCHAR)e->ActiveReceiver)
         return;
     if (r[0] == HIDPP_RID_LONG && r[1] == e->DevIndex &&
         r[2] == e->RawFeatureIndex && (r[3] >> 4) == EVT_RAW_XY) {
@@ -426,7 +489,7 @@ ChannelReader(PVOID arg)
             continue;
 
         EnterCriticalSection(&e->CmdLock);
-        if (e->HavePending) {
+        if (e->HavePending && c->Receiver == (UCHAR)e->PendingRx) {
             int match = c->Buf[1] == e->ExpectKey[0] &&
                         c->Buf[2] == e->ExpectKey[1] &&
                         c->Buf[3] == e->ExpectKey[2];
@@ -453,13 +516,15 @@ ChannelReader(PVOID arg)
             }
         }
         LeaveCriticalSection(&e->CmdLock);
-        DispatchAsync(e, c->Buf, rd);
+        DispatchAsync(e, c, c->Buf, rd);
     }
 dead:
     /* real channel death -> ask worker to re-init everything.
      * Deaths caused by StopReaders/engine stop are normal and must
-     * not re-arm ReinitEvent (self-perpetuating reinit storm). */
+     * not re-arm ReinitEvent (self-perpetuating reinit storm). A dead
+     * channel on an unused receiver is also not worth a reinit. */
     if ((c->Kind == CH_SHORT || c->Kind == CH_LONG) &&
+        (e->ActiveReceiver < 0 || c->Receiver == (UCHAR)e->ActiveReceiver) &&
         !e->ReadersStopping &&
         WaitForSingleObject(e->StopEvent, 0) != WAIT_OBJECT_0) {
         LOG(L"reader kind=%d unexpected death -> reinit", c->Kind);
@@ -473,22 +538,22 @@ dead:
 /* ------------------------------------------------------------------ */
 
 static int
-GetFeatureIndex(PHIDPP_ENGINE e, UCHAR dev, USHORT feature)
+GetFeatureIndex(PHIDPP_ENGINE e, int rx, UCHAR dev, USHORT feature)
 {
     UCHAR resp[64] = {0};
     UCHAR prm[2] = { (UCHAR)(feature >> 8), (UCHAR)(feature & 0xFF) };
-    int n = FapCall(e, dev, 0x00, FN_GET_FEATURE_IDX, prm, 2, resp, sizeof(resp));
+    int n = FapCall(e, rx, dev, 0x00, FN_GET_FEATURE_IDX, prm, 2, resp, sizeof(resp));
     if (n >= 5)
         return resp[4];
     return 0;
 }
 
 static BOOL
-GetRawInfo(PHIDPP_ENGINE e, UCHAR dev, UCHAR fidx)
+GetRawInfo(PHIDPP_ENGINE e, int rx, UCHAR dev, UCHAR fidx)
 {
     UCHAR resp[64] = {0};
     UCHAR *p;
-    int n = FapCall(e, dev, fidx, FN_RAW_GET_INFO, NULL, 0, resp, sizeof(resp));
+    int n = FapCall(e, rx, dev, fidx, FN_RAW_GET_INFO, NULL, 0, resp, sizeof(resp));
     if (n < 20)
         return FALSE;
     p = resp + 4;
@@ -507,38 +572,48 @@ GetRawInfo(PHIDPP_ENGINE e, UCHAR dev, UCHAR fidx)
 }
 
 static BOOL
-SetRawState(PHIDPP_ENGINE e, UCHAR dev, UCHAR fidx, BOOL on)
+SetRawState(PHIDPP_ENGINE e, int rx, UCHAR dev, UCHAR fidx, BOOL on)
 {
     UCHAR resp[64] = {0};
     UCHAR prm[1] = { (UCHAR)((on ? 0x01 : 0x00) | 0x04) };
-    int n = FapCall(e, dev, fidx, FN_RAW_SET_STATE, prm, 1, resp, sizeof(resp));
+    int n = FapCall(e, rx, dev, fidx, FN_RAW_SET_STATE, prm, 1, resp, sizeof(resp));
     return n >= 0;
 }
 
-/* find the T650 among paired slots; returns device index or 0 */
+/* find the T650 among paired slots on every receiver present;
+ * returns device index or 0, and sets e->ActiveReceiver on success */
 static UCHAR
 FindTouchpad(PHIDPP_ENGINE e)
 {
     UCHAR dev;
     UCHAR resp[64];
+    ULONG rx;
 
-    for (dev = 1; dev <= 6; dev++) {
-        int p;
-        memset(resp, 0, sizeof(resp));
-        p = Ping(e, dev, resp, sizeof(resp));
-        if (p <= 0) {
-            LOG(L"ping dev%u -> %d", dev, p);
-            continue;
-        }
-        LOG(L"ping dev%u ok proto=%u.%u", dev, resp[4], resp[5]);
-        /* resp[4..5] = protocol major/minor for FAP echo */
-        {
-            int fidx = GetFeatureIndex(e, dev, FEAT_TOUCHPAD_RAW);
-            if (fidx) {
-                e->DevIndex = dev;
-                e->RawFeatureIndex = (UCHAR)fidx;
-                LOG(L"WTP device at index %u rawfeat=%u", dev, fidx);
-                return dev;
+    for (rx = 0; rx < e->ReceiverCount; rx++) {
+        if (!ChannelFor(e, HIDPP_RID_SHORT, (int)rx) ||
+            !ChannelFor(e, HIDPP_RID_LONG, (int)rx))
+            continue;   /* receiver lacks the command channels */
+        if (e->ReceiverCount > 1)
+            LOG(L"scanning receiver %lu", rx);
+        for (dev = 1; dev <= 6; dev++) {
+            int p;
+            memset(resp, 0, sizeof(resp));
+            p = Ping(e, (int)rx, dev, resp, sizeof(resp));
+            if (p <= 0) {
+                LOG(L"ping rx%lu dev%u -> %d", rx, dev, p);
+                continue;
+            }
+            LOG(L"ping rx%lu dev%u ok proto=%u.%u", rx, dev, resp[4], resp[5]);
+            /* resp[4..5] = protocol major/minor for FAP echo */
+            {
+                int fidx = GetFeatureIndex(e, (int)rx, dev, FEAT_TOUCHPAD_RAW);
+                if (fidx) {
+                    e->DevIndex = dev;
+                    e->RawFeatureIndex = (UCHAR)fidx;
+                    e->ActiveReceiver = (int)rx;
+                    LOG(L"WTP device at rx%lu index %u rawfeat=%u", rx, dev, fidx);
+                    return dev;
+                }
             }
         }
     }
@@ -592,7 +667,7 @@ WorkerThread(PVOID arg)
         StartReaders(e);
 
         e->DevIndex = FindTouchpad(e);
-        if (!e->DevIndex || !GetRawInfo(e, e->DevIndex, e->RawFeatureIndex)) {
+        if (!e->DevIndex || !GetRawInfo(e, e->ActiveReceiver, e->DevIndex, e->RawFeatureIndex)) {
             StopReaders(e);
             CloseReceivers(e);
             WaitForSingleObject(e->StopEvent, 3000);
@@ -600,7 +675,7 @@ WorkerThread(PVOID arg)
         }
 
         memset(e->Active, 0, sizeof(e->Active));
-        if (!SetRawState(e, e->DevIndex, e->RawFeatureIndex, TRUE)) {
+        if (!SetRawState(e, e->ActiveReceiver, e->DevIndex, e->RawFeatureIndex, TRUE)) {
             StopReaders(e);
             CloseReceivers(e);
             WaitForSingleObject(e->StopEvent, 3000);
@@ -608,7 +683,7 @@ WorkerThread(PVOID arg)
         }
 
         InterlockedExchange(&e->Streaming, 1);
-        LOG(L"T650 streaming (idx=%u)", e->DevIndex);
+        LOG(L"T650 streaming (rx=%d idx=%u)", e->ActiveReceiver, e->DevIndex);
         if (e->StateCb)
             e->StateCb(e->Context, TRUE);
 
@@ -624,7 +699,7 @@ WorkerThread(PVOID arg)
         if (e->StateCb)
             e->StateCb(e->Context, FALSE);
         /* try to leave pad in a clean state */
-        SetRawState(e, e->DevIndex, e->RawFeatureIndex, FALSE);
+        SetRawState(e, e->ActiveReceiver, e->DevIndex, e->RawFeatureIndex, FALSE);
         StopReaders(e);
         CloseReceivers(e);
     }
@@ -660,6 +735,21 @@ VOID
 HidppEngineStart(_In_ PHIDPP_ENGINE Engine)
 {
     Engine->Worker = CreateThread(NULL, 0, WorkerThread, Engine, 0, NULL);
+}
+
+BOOLEAN
+HidppEngineActiveReceiverKey(_In_ PHIDPP_ENGINE Engine,
+                             _Out_writes_(OutLen) WCHAR *Out,
+                             _In_ DWORD OutLen)
+{
+    if (!Engine || !Out || !OutLen)
+        return FALSE;
+    Out[0] = 0;
+    if (Engine->ActiveReceiver < 0 ||
+        Engine->ActiveReceiver >= (int)Engine->ReceiverCount)
+        return FALSE;
+    lstrcpynW(Out, Engine->ReceiverKey[Engine->ActiveReceiver], OutLen);
+    return Out[0] != 0;
 }
 
 VOID

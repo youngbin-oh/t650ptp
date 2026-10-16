@@ -14,9 +14,27 @@ Logitech T650 ──RF──> Unifying 수신기 ──USB──> T650Ptp.dll (U
 - `driver/`  — 드라이버 소스 (device.c, hidpp.c, descriptor.h, util.c, log.c)
 - `probe/`   — 프로토콜 프로브/검증 도구 (hidpp.py, capture.py, desc_check.py, feeder.py, verify.py)
 - `service/` — `ptp_bridge.py`: 폴백 브릿지 (드라이버가 수신기 접근 불가 시)
-- `build.ps1` — EWDK로 빌드+테스트서명 → `dist/`
-- `install.ps1` — 인증서 신뢰 + 드라이버 패키지 설치 + root 장치 생성
-- `uninstall.ps1` — 제거
+- `build.ps1` — EWDK로 빌드+테스트서명 → `dist/` + 배포용 `T650Ptp.zip`
+- `install.ps1` / `install.cmd` — 인증서 신뢰 + 패키지 설치 + 장치 생성 +
+  T650이 붙은 수신기의 레거시 입력 인터페이스만 자동 비활성화
+- `uninstall.ps1` / `uninstall.cmd` — 제거 + 레거시 인터페이스 복원
+
+## 배포판 설치 (빌드 없이 사용)
+
+GitHub Release의 `T650Ptp.zip`을 받아 압축 해제 후:
+
+1. **`install.cmd` 더블클릭** → UAC 승인 → 끝
+   (인증서 신뢰 → 드라이버 패키지 등록 → 가상 장치 생성 →
+   T650이 붙어있는 수신기의 cooked 마우스 인터페이스만 자동 비활성화)
+2. 제거는 **`uninstall.cmd` 더블클릭**.
+
+- EWDK/파이썬/개발도구 불필요. x64 Windows 10/11, 관리자 승인만 요구.
+- 테스트 서명 인증서가 로컬 머신의 Root+TrustedPublisher에 등록된다.
+- 수신기가 여러 개 꽂혀 있어도 드라이버가 T650이 실제로 페어링된
+  수신기를 찾고, 설치기는 그 수신기의 인터페이스만 건드린다.
+- 설치 시 T650이 절전이고 수신기가 여러 개면 어느 수신기인지 못 정해
+  인터페이스 비활성화를 건너뛴다 — 패드를 깨운 뒤 install.ps1을
+  한 번 더 실행하면 된다(재실행 안전).
 
 ## 사전 조건
 
@@ -42,13 +60,12 @@ Logitech T650 ──RF──> Unifying 수신기 ──USB──> T650Ptp.dll (U
 `build.ps1`이 `T650PtpTest` 자체서명 코드서명 인증서가 없으면 자동 생성해
 `dist\T650PtpTest.cer`로 내보내고, `install.ps1`이 이를 신뢰 저장소에 넣는다.
 
-## 설치 후 주의 — 레거시 입력 경로 비활성화
+## 설치 후 주의 — 레거시 입력 경로
 
 T650의 cooked HID 인터페이스(수신기의 MI_01)가 켜져 있으면 Windows에
-입력이 **이중으로** 들어가 탭/드래그가 망가진다. 장치 관리자에서
-수신기의 HID-compliant 마우스/터치패드 인터페이스를 찾아 사용 안 함으로
-바꾼다. 이 드라이버의 가상 장치(`T650 Precision Touchpad`)가 유일한
-입력 경로가 되어야 정상 동작한다.
+입력이 **이중으로** 들어가 탭/드래그가 망가진다. `install.ps1`이
+T650이 실제로 붙은 수신기의 MI_01만 자동으로 끄므로(`-KeepCooked`로
+생략 가능) 수동 조치는 필요 없다. `uninstall.ps1`은 제거 시 다시 켠다.
 
 ## 검증
 

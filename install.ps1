@@ -12,7 +12,8 @@
 #>
 param(
     [string]$Dist = "$PSScriptRoot\dist",
-    [switch]$TestSigning
+    [switch]$TestSigning,
+    [switch]$KeepCooked   # do not disable the receiver's cooked input interface
 )
 $ErrorActionPreference = 'Stop'
 $cer = "$Dist\T650PtpTest.cer"
@@ -43,7 +44,13 @@ if ($TestSigning) {
 
 Write-Host "adding driver package..."
 pnputil /add-driver $inf /install
-if ($LASTEXITCODE -ne 0) { throw "pnputil /add-driver failed (signature? rerun with -TestSigning after SB off)" }
+# pnputil exits non-zero on informational outcomes too (already-present,
+# reboot-required=3010). Verify the result instead of trusting $LASTEXITCODE:
+# the package must be in the driver store after this call.
+$installed = pnputil /enum-drivers | Out-String
+if ($installed -notmatch '(?i)t650ptp\.inf') {
+    throw "pnputil /add-driver failed (signature? rerun with -TestSigning after SB off)"
+}
 
 # --- create the devnode ---------------------------------------------------
 $src = @'
@@ -115,14 +122,147 @@ public static class RootEnum
 '@
 Add-Type -TypeDefinition $src -Language CSharp -ReferencedAssemblies System.ComponentModel
 
-try {
-    pnputil /add-device $hwid $inf 2>$null
-    if ($LASTEXITCODE -ne 0) { throw "add-device unsupported" }
-    Write-Host "device node created via pnputil"
-} catch {
-    Write-Host "pnputil /add-device unavailable -> SetupDi root enumeration"
-    [RootEnum]::Create($hwid, (Resolve-Path $inf).Path)
-    Write-Host "device node created via SetupDi"
+$existing = @(Get-PnpDevice -ErrorAction SilentlyContinue |
+    Where-Object { $_.InstanceId -like 'ROOT\T650PTP*' })
+if ($existing.Count -gt 1) {
+    # stale duplicates from earlier installs create competing driver
+    # instances that race on the same receiver channels - keep the first
+    $existing | Select-Object -Skip 1 | ForEach-Object {
+        Write-Host "removing duplicate node $($_.InstanceId)"
+        pnputil /remove-device $_.InstanceId | Out-Null
+    }
+    $existing = @($existing | Select-Object -First 1)
+}
+if (-not $existing) {
+    try {
+        pnputil /add-device $hwid $inf 2>$null
+        if ($LASTEXITCODE -ne 0) { throw "add-device unsupported" }
+        Write-Host "device node created via pnputil"
+    } catch {
+        Write-Host "pnputil /add-device unavailable -> SetupDi root enumeration"
+        [RootEnum]::Create($hwid, (Resolve-Path $inf).Path)
+        Write-Host "device node created via SetupDi"
+    }
+} else {
+    Write-Host "device node exists: $($existing[0].InstanceId) - restarting to load new driver"
+    pnputil /restart-device $existing[0].InstanceId 2>$null | Out-Null
+}
+
+# --- disable the cooked-input (mouse) interface of the receiver owning the T650 ---
+# With multiple Unifying receivers plugged in, only the one actually paired
+# to the T650 must lose its cooked path; disabling the wrong receiver's
+# interface kills the other dongle's devices. The driver reports which
+# receiver it attached to via the vendor feature report.
+if (-not $KeepCooked) {
+    $vsrc = @'
+using System;
+using System.Collections.Generic;
+using System.Text;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class VendProbe
+{
+    [DllImport("setupapi.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern IntPtr SetupDiGetClassDevsW(ref Guid ClassGuid, string Enum,
+        IntPtr hwndParent, uint Flags);
+    [DllImport("setupapi.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool SetupDiEnumDeviceInterfaces(IntPtr set, IntPtr info,
+        ref Guid guid, uint idx, ref SP_DEVICE_INTERFACE_DATA ifd);
+    [DllImport("setupapi.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool SetupDiGetDeviceInterfaceDetailW(IntPtr set,
+        ref SP_DEVICE_INTERFACE_DATA ifd, IntPtr detail, uint need,
+        out uint outNeed, IntPtr di);
+    [DllImport("setupapi.dll", SetLastError=true)]
+    static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+    [DllImport("hid.dll", SetLastError=true)]
+    static extern void HidD_GetHidGuid(out Guid g);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern SafeFileHandle CreateFileW(string path, uint access,
+        uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+    [DllImport("hid.dll", SetLastError=true)]
+    static extern bool HidD_GetFeature(SafeFileHandle h, byte[] buf, int len);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct SP_DEVICE_INTERFACE_DATA { public uint cbSize; public Guid ClassGuid;
+        public uint Flags; public IntPtr Reserved; }
+
+    public static string Probe(out bool connected)
+    {
+        connected = false;
+        Guid g; HidD_GetHidGuid(out g);
+        IntPtr set = SetupDiGetClassDevsW(ref g, null, IntPtr.Zero, 0x12);
+        if (set == new IntPtr(-1)) return null;
+        try {
+            for (uint i = 0; ; i++) {
+                var ifd = new SP_DEVICE_INTERFACE_DATA { cbSize = (uint)Marshal.SizeOf<SP_DEVICE_INTERFACE_DATA>() };
+                if (!SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref g, i, ref ifd)) break;
+                uint need; SetupDiGetDeviceInterfaceDetailW(set, ref ifd, IntPtr.Zero, 0, out need, IntPtr.Zero);
+                IntPtr buf = Marshal.AllocHGlobal((int)need);
+                Marshal.WriteInt32(buf, IntPtr.Size == 8 ? 8 : 5);
+                try {
+                    if (!SetupDiGetDeviceInterfaceDetailW(set, ref ifd, buf, need, out need, IntPtr.Zero)) continue;
+                    string path = Marshal.PtrToStringUni(buf + 4);
+                    if (path == null || path.IndexOf("t650ptp&col", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    using (var h = CreateFileW(path, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+                        if (h.IsInvalid) continue;
+                        var r = new byte[64]; r[0] = 9;
+                        if (!HidD_GetFeature(h, r, 64)) continue;
+                        if (Encoding.ASCII.GetString(r, 4, 7) != "T650PTP") continue;
+                        connected = r[1] != 0;
+                        string key = Encoding.Unicode.GetString(r, 16, 32).TrimEnd('\0');
+                        return key;
+                    }
+                } finally { Marshal.FreeHGlobal(buf); }
+            }
+        } finally { SetupDiDestroyDeviceInfoList(set); }
+        return null;
+    }
+}
+'@
+    Add-Type -TypeDefinition $vsrc -Language CSharp
+
+    $rxKey = $null
+    $deadline = (Get-Date).AddSeconds(20)
+    do {
+        $conn = $false
+        $rxKey = [VendProbe]::Probe([ref]$conn)
+        if ($rxKey) { break }
+        Start-Sleep -Milliseconds 700
+    } while ((Get-Date) -lt $deadline)
+
+    if (-not $rxKey) {
+        # pad asleep or single-receiver machine: if exactly one C52B
+        # receiver exists, its mi_02 instance is still unambiguous
+        $all = Get-PnpDevice | Where-Object { $_.InstanceId -like 'HID\VID_046D&PID_C52B&MI_02&COL01\*' }
+        $keys = @($all | ForEach-Object { ($_.InstanceId -split '\\')[2] -replace '&\d{4}$','' } | Sort-Object -Unique)
+        if ($keys.Count -eq 1) { $rxKey = $keys[0]; Write-Host "single receiver fallback: $rxKey" }
+    }
+
+    if (-not $rxKey) {
+        Write-Warning "T650 receiver not identified (pad asleep or multiple receivers?)."
+        Write-Warning "Cooked interface NOT disabled - touch the pad so it wakes, then rerun:"
+        Write-Warning "  .\install.ps1            (re-run is safe)"
+    } else {
+        $mi02 = Get-PnpDevice | Where-Object {
+            $_.InstanceId -like "HID\VID_046D&PID_C52B&MI_02*$rxKey*" } | Select-Object -First 1
+        if (-not $mi02) {
+            Write-Warning "mi_02 node for receiver $rxKey not found; cooked interface left enabled"
+        } else {
+            $iface  = (Get-PnpDeviceProperty -InstanceId $mi02.InstanceId -KeyName DEVPKEY_Device_Parent).Data
+            $comp   = (Get-PnpDeviceProperty -InstanceId $iface -KeyName DEVPKEY_Device_Parent).Data
+            $children = (Get-PnpDeviceProperty -InstanceId $comp -KeyName DEVPKEY_Device_Children).Data
+            $mi01 = @($children | Where-Object { $_ -like '*&MI_01*' })
+            foreach ($id in $mi01) {
+                $dev = Get-PnpDevice -InstanceId $id -ErrorAction SilentlyContinue
+                if ($dev -and $dev.Status -eq 'OK') {
+                    Write-Host "disabling cooked interface $id (receiver $rxKey)"
+                    Disable-PnpDevice -InstanceId $id -Confirm:$false
+                }
+            }
+            if (-not $mi01) { Write-Host "no MI_01 interface under $comp (already disabled?)" }
+        }
+    }
 }
 
 Write-Host ""

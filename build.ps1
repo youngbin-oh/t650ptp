@@ -67,5 +67,18 @@ try {
 }
 finally { Pop-Location }
 
+# --- release zip: scripts at root + dist\ so install.cmd works on extract ---
+$stage = "$PSScriptRoot\release-stage"
+Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path "$stage\dist" | Out-Null
+Copy-Item "$dist\*" "$stage\dist\" -Force -Exclude *.zip
+Copy-Item "$PSScriptRoot\install.ps1", "$PSScriptRoot\uninstall.ps1", `
+          "$PSScriptRoot\install.cmd", "$PSScriptRoot\uninstall.cmd" `
+          -Destination $stage -Force
+$zip = "$dist\T650Ptp.zip"
+Remove-Item $zip -Force -ErrorAction SilentlyContinue
+Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+Remove-Item $stage -Recurse -Force
+
 Write-Host "Done -> $dist"
 Get-ChildItem $dist | Format-Table Name, Length

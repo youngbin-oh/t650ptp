@@ -75,3 +75,9 @@ VOID HidppEngineDestroy(_In_ PHIDPP_ENGINE Engine);
 /* pump/reconnect; Start() launches worker which keeps the link alive */
 VOID HidppEngineStart(_In_ PHIDPP_ENGINE Engine);
 VOID HidppEngineStop(_In_ PHIDPP_ENGINE Engine);
+
+/* writes the active receiver's instance key (e.g. "7&2641d9f8&1") into
+ * Out as a NUL-terminated WCHAR string; FALSE if not attached yet. */
+BOOLEAN HidppEngineActiveReceiverKey(
+    _In_ PHIDPP_ENGINE Engine, _Out_writes_(OutLen) WCHAR *Out,
+    _In_ DWORD OutLen);

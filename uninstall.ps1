@@ -22,4 +22,12 @@ foreach ($oem in (pnputil /enum-drivers |
         pnputil /delete-driver $oem /uninstall /force
     }
 }
+# restore cooked-input interfaces we disabled at install time
+Get-PnpDevice | Where-Object {
+    $_.InstanceId -like 'USB\VID_046D&PID_C52B&MI_01*' -and $_.Status -eq 'Error'
+} | ForEach-Object {
+    Write-Host "re-enabling $($_.InstanceId)"
+    Enable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false
+}
+
 Write-Host "done"
