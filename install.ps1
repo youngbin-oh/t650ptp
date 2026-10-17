@@ -111,12 +111,19 @@ public static class RootEnum
                 throw new Win32Exception();
             if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, ref di))
                 throw new Win32Exception();
-            bool reboot;
-            if (!UpdateDriverForPlugAndPlayDevices(IntPtr.Zero, hwid, infPath,
-                    INSTALLFLAG_FORCE, out reboot))
-                throw new Win32Exception();
-            if (reboot) Console.WriteLine("REBOOT required");
+            ForceUpdate(hwid, infPath);
         } finally { SetupDiDestroyDeviceInfoList(set); }
+    }
+
+    /* re-point an existing devnode at THIS inf - pnputil /install keeps the
+     * old binding when multiple matching packages sit in the store */
+    public static void ForceUpdate(string hwid, string infPath)
+    {
+        bool reboot;
+        if (!UpdateDriverForPlugAndPlayDevices(IntPtr.Zero, hwid, infPath,
+                INSTALLFLAG_FORCE, out reboot))
+            throw new Win32Exception();
+        if (reboot) Console.WriteLine("REBOOT required");
     }
 }
 '@
@@ -144,8 +151,36 @@ if (-not $existing) {
         Write-Host "device node created via SetupDi"
     }
 } else {
-    Write-Host "device node exists: $($existing[0].InstanceId) - restarting to load new driver"
+    Write-Host "device node exists: $($existing[0].InstanceId) - rebinding to new package + restarting"
+    [RootEnum]::ForceUpdate($hwid, (Resolve-Path $inf).Path)
     pnputil /restart-device $existing[0].InstanceId 2>$null | Out-Null
+    Start-Sleep 2
+
+    # verify the running host actually loaded the new dll; wudfhost can
+    # keep the old binary mapped across a plain device restart, so find
+    # the host carrying it and recycle that process before enabling again
+    $want = (Get-FileHash "$Dist\T650Ptp.dll").Hash
+    function Get-StaleHost {
+        Get-Process wudfhost -ErrorAction SilentlyContinue | Where-Object {
+            $p = $_; $p.Modules | Where-Object {
+                $_.ModuleName -like '*T650Ptp*' -and
+                (Get-FileHash $_.FileName -ErrorAction SilentlyContinue).Hash -ne $want
+            }
+        } | Select-Object -First 1
+    }
+    $stale = Get-StaleHost
+    if ($stale) {
+        Write-Host "stale driver binary in wudfhost pid $($stale.Id) - recycling host"
+        Disable-PnpDevice -InstanceId $existing[0].InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+        Start-Sleep 1
+        $stale | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep 1
+        Enable-PnpDevice -InstanceId $existing[0].InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+        Start-Sleep 2
+        if (Get-StaleHost) {
+            Write-Warning "old driver binary still loaded - a reboot may be required to pick up the new build"
+        }
+    }
 }
 
 # --- disable the cooked-input (mouse) interface of the receiver owning the T650 ---
@@ -244,6 +279,8 @@ public static class VendProbe
         Write-Warning "Cooked interface NOT disabled - touch the pad so it wakes, then rerun:"
         Write-Warning "  .\install.ps1            (re-run is safe)"
     } else {
+        # resolve the receiver's composite parent; bail out unless the
+        # reported key maps to an actual present MI_02 child interface
         $mi02 = Get-PnpDevice | Where-Object {
             $_.InstanceId -like "HID\VID_046D&PID_C52B&MI_02*$rxKey*" } | Select-Object -First 1
         if (-not $mi02) {
@@ -252,15 +289,36 @@ public static class VendProbe
             $iface  = (Get-PnpDeviceProperty -InstanceId $mi02.InstanceId -KeyName DEVPKEY_Device_Parent).Data
             $comp   = (Get-PnpDeviceProperty -InstanceId $iface -KeyName DEVPKEY_Device_Parent).Data
             $children = (Get-PnpDeviceProperty -InstanceId $comp -KeyName DEVPKEY_Device_Children).Data
-            $mi01 = @($children | Where-Object { $_ -like '*&MI_01*' })
-            foreach ($id in $mi01) {
+            $targets = @($children | Where-Object { $_ -like '*&MI_01*' })
+
+            # --- bookkeeping: only WE may disable cooked interfaces ----------
+            # Track every interface we disabled so (a) re-runs can restore the
+            # old receiver after the T650 is re-paired elsewhere and
+            # (b) uninstall can restore exactly our changes.
+            $stateFile = 'C:\ProgramData\T650Ptp\cooked-disabled.txt'
+            New-Item -ItemType Directory -Force -Path (Split-Path $stateFile) | Out-Null
+            $prev = @()
+            if (Test-Path $stateFile) {
+                $prev = @(Get-Content $stateFile | Where-Object { $_ -match 'MI_01' })
+            }
+            # restore interfaces we previously disabled that are NOT targets now
+            foreach ($id in $prev | Where-Object { $targets -notcontains $_ }) {
+                $dev = Get-PnpDevice -InstanceId $id -ErrorAction SilentlyContinue
+                if ($dev -and $dev.Status -ne 'OK') {
+                    Write-Host "restoring previously disabled $id (no longer the T650 receiver)"
+                    Enable-PnpDevice -InstanceId $id -Confirm:$false -ErrorAction SilentlyContinue
+                }
+            }
+            foreach ($id in $targets) {
                 $dev = Get-PnpDevice -InstanceId $id -ErrorAction SilentlyContinue
                 if ($dev -and $dev.Status -eq 'OK') {
                     Write-Host "disabling cooked interface $id (receiver $rxKey)"
                     Disable-PnpDevice -InstanceId $id -Confirm:$false
                 }
             }
-            if (-not $mi01) { Write-Host "no MI_01 interface under $comp (already disabled?)" }
+            # persist the exact set we are keeping disabled
+            $targets | Set-Content $stateFile
+            if (-not $targets) { Write-Host "no MI_01 interface under $comp (already disabled?)" }
         }
     }
 }

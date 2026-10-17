@@ -22,12 +22,28 @@ foreach ($oem in (pnputil /enum-drivers |
         pnputil /delete-driver $oem /uninstall /force
     }
 }
-# restore cooked-input interfaces we disabled at install time
-Get-PnpDevice | Where-Object {
-    $_.InstanceId -like 'USB\VID_046D&PID_C52B&MI_01*' -and $_.Status -eq 'Error'
-} | ForEach-Object {
-    Write-Host "re-enabling $($_.InstanceId)"
-    Enable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false
+# restore cooked-input interfaces we disabled at install time.
+# Prefer the recorded set; fall back to every disabled C52B MI_01 so
+# nothing is left dead even if the state file was lost.
+$stateFile = 'C:\ProgramData\T650Ptp\cooked-disabled.txt'
+$recorded = @()
+if (Test-Path $stateFile) {
+    $recorded = @(Get-Content $stateFile | Where-Object { $_ -match 'MI_01' })
 }
+$toRestore = Get-PnpDevice | Where-Object {
+    $_.InstanceId -like 'USB\VID_046D&PID_C52B&MI_01*' -and $_.Status -eq 'Error'
+}
+foreach ($d in $toRestore) {
+    Write-Host "re-enabling $($d.InstanceId)"
+    Enable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+}
+foreach ($id in $recorded) {
+    $dev = Get-PnpDevice -InstanceId $id -ErrorAction SilentlyContinue
+    if ($dev -and $dev.Status -ne 'OK') {
+        Write-Host "re-enabling recorded $id"
+        Enable-PnpDevice -InstanceId $id -Confirm:$false -ErrorAction SilentlyContinue
+    }
+}
+Remove-Item $stateFile -Force -ErrorAction SilentlyContinue
 
 Write-Host "done"

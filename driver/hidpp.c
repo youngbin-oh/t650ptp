@@ -89,6 +89,7 @@ struct _HIDPP_ENGINE {
      * Active[] so the watchdog thread can flush safely. */
     DWORD PendingTick;
     DWORD LastRawTick;
+    DWORD LastEmitCount;    /* contacts in the last emitted frame */
     CRITICAL_SECTION FrameLock;
     int    QuietScans;       /* suppress per-ping scan logs after N fails */
 };
@@ -211,7 +212,10 @@ OpenReceivers(PHIDPP_ENGINE e)
                         FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                         OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
         if (h == INVALID_HANDLE_VALUE) {
-            LOG(L"DJ open fail %u %ls", GetLastError(), detail->DevicePath);
+            /* err 5 on mi_00/mi_01 collections is routine; quiet it once
+             * scans keep failing so idle rescan loops don't spam the log */
+            if (!e->QuietScans)
+                LOG(L"DJ open fail %u %ls", GetLastError(), detail->DevicePath);
             LocalFree(detail);
             continue;
         }
@@ -238,7 +242,8 @@ OpenReceivers(PHIDPP_ENGINE e)
             c->OvR.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
             c->OvW.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
             e->ChannelCount++;
-            LOG(L"DJ channel rx=%lu kind=%d %ls", rx, k, detail->DevicePath);
+            if (!e->QuietScans)
+                LOG(L"DJ channel rx=%lu kind=%d %ls", rx, k, detail->DevicePath);
         } else {
             CloseHandle(h);
         }
@@ -401,6 +406,7 @@ EmitFrame(PHIDPP_ENGINE e, UCHAR button)
             list[n++] = e->Active[i];
     memset(e->Active, 0, sizeof(e->Active));
     e->PendingTick = 0;
+    e->LastEmitCount = n;
     e->FrameCb(e->Context, list, n, button);
 }
 
@@ -420,6 +426,12 @@ OnRawReport(PHIDPP_ENGINE e, const UCHAR *p16)
     DWORD now = GetTickCount();
 
     EnterCriticalSection(&e->FrameLock);
+    /* gap instrumentation: while contacts are down the pad streams at
+     * ~55fps, so a >60ms hole means packets are not reaching us (read
+     * path stall, USB scheduling, ...) - the distinguishing evidence
+     * for machine-specific flicker vs our emit logic */
+    if (e->LastEmitCount && e->LastRawTick && now - e->LastRawTick > 60)
+        LOG(L"raw gap %lums mid-contact", now - e->LastRawTick);
     e->LastRawTick = now;
 
     /* the previous frame's eof packet was lost if its pending set is
@@ -728,7 +740,9 @@ WorkerThread(PVOID arg)
 
     while (WaitForSingleObject(e->StopEvent, 0) != WAIT_OBJECT_0) {
         if (OpenReceivers(e) != STATUS_SUCCESS) {
-            LOG(L"no DJ channels, retrying");
+            if (scanFails < 3)
+                LOG(L"no DJ channels, retrying");
+            scanFails++;
             WaitForSingleObject(e->StopEvent, 3000);
             continue;
         }

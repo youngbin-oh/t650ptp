@@ -66,6 +66,28 @@ VID_044E&PID_1218 reference device), with cursor + multi-touch + gestures.
 - install.ps1 must not create a second ROOT\T650PTP node - duplicates
   each bind a driver instance that races on the receiver channels.
   Always check for an existing node first; extras are removed.
+- Rebinding a node to a new build: UpdateDriverForPlugAndPlayDevices
+  (INSTALLFLAG_FORCE) + pnputil /restart-device is NOT enough -
+  wudfhost keeps the old dll mapped. Verify the loaded module hash
+  against dist\T650Ptp.dll; if stale, disable node -> Stop-Process the
+  wudfhost carrying our dll -> enable node -> re-verify.
+- CRITICAL: rebuilding with the SAME DriverVer produces a byte-identical
+  INF -> Windows dedupes the package onto the EXISTING DriverStore
+  folder and the new dll silently never reaches the device. ALWAYS bump
+  <TimeStamp> in the vcxproj before rebuild+install. Verified failure:
+  two different 1.0.0.19 binaries, only the first ever loaded.
+- Interfaces this installer disables are recorded in
+  C:\ProgramData\T650Ptp\cooked-disabled.txt; a later install restores
+  recorded interfaces that are no longer the active receiver's
+  (receiver re-pairing auto-heals), and uninstall restores the set.
+- Log: driver keeps driver.log open (_wfsopen _SH_DENYNO so readers
+  aren't blocked), rotates at 8MB into driver.log.old both at init and
+  during a session. Per-call fopen/fclose was a real stall source on a
+  machine where the log had reached 370MB (write -> stall -> flicker ->
+  more transitions -> more writes feedback loop).
+- Idle rescan noise: after 3 consecutive failed attaches QuietScans
+  suppresses per-channel/per-ping logs (a sleeping pad rescans every
+  3s for hours otherwise). Attach success re-enables logging.
 
 ## Known risks / open questions
 - Real-finger frames unverified (no physical touch during bring-up).

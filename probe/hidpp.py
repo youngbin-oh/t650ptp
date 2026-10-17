@@ -27,8 +27,12 @@ def find_dj_paths(vid=0x046D, pid=0xC52B):
     for d in hid.enumerate(vid, pid):
         if d["usage_page"] != 0xFF00:
             continue
-        # group by device parent (part before &ColNN)
-        base = d["path"].decode().split("&Col")[0]
+        # group by receiver instance: the segment after '#' minus the
+        # per-collection &NNNN tail (the part before &ColNN is identical
+        # for every receiver - using it would merge all receivers)
+        p = d["path"].decode()
+        seg = p.split("#")
+        base = seg[2].rsplit("&", 1)[0] if len(seg) > 2 else p
         grouped.setdefault(base, {})[d["usage"]] = d["path"]
     for base, m in grouped.items():
         short = m.get(0x0001)
