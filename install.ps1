@@ -223,7 +223,7 @@ public static class VendProbe
     Add-Type -TypeDefinition $vsrc -Language CSharp
 
     $rxKey = $null
-    $deadline = (Get-Date).AddSeconds(20)
+    $deadline = (Get-Date).AddSeconds(45)   # attach can outlast a cold probe
     do {
         $conn = $false
         $rxKey = [VendProbe]::Probe([ref]$conn)

@@ -94,8 +94,23 @@ Key lessons from the tap/drag saga:
   Contact Identifier per new physical touch (nextCid++).
 - T650 trickles empty frames after the last lift; each one used to
   drain a hold slot -> releases arrived 300-500ms late -> taps died.
-  Count==0 frames release ALL slots immediately; hold grace (1 frame)
-  applies only to partial-contact flicker.
+  Release is now purely TIME-based: a slot absent <SLOT_GRACE_MS (80ms)
+  keeps reporting tip-down at last coords; sustained absence emits one
+  tip=0 record then frees the slot.
+- Multi-contact frames span several packets and only emit on their eof
+  packet. A lost eof used to stall the emit path -> 25ms silence ->
+  watchdog all-up -> release+re-down = cursor flicker, worse with more
+  contacts ("worse after gestures"). Fix: partial sets older than
+  FRAME_STALE_MS (15ms) flush as their own frame - checked at the top of
+  OnRawReport AND from the watchdog via HidppEngineFlushStaleFrame under
+  FrameLock. Log line: "eof lost - flushed stale frame".
+- DJ connection events (0x40/41/42) on our dev index used to force a
+  full ~1s reinit even when the raw stream was alive. Now gated on
+  stream health: ignored when raw frames arrived <500ms ago; the 5s
+  debounce remains for genuinely dead streams.
+- Idle rescan loop was filling the log (~370MB): expected reader deaths
+  (err 995 from StopReaders) and per-ping scan detail are now suppressed
+  - QuietScans after 3 consecutive failed scans, resets on attach.
 - ContactCount includes the one-shot tip=0 release records for that
   frame (documented release edge), then contacts drop out next frame.
 - Release watchdog: 15ms poll / 25ms silence -> synthetic all-up.

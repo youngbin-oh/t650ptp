@@ -81,3 +81,8 @@ VOID HidppEngineStop(_In_ PHIDPP_ENGINE Engine);
 BOOLEAN HidppEngineActiveReceiverKey(
     _In_ PHIDPP_ENGINE Engine, _Out_writes_(OutLen) WCHAR *Out,
     _In_ DWORD OutLen);
+
+/* flush a pending multi-packet frame whose eof was lost (>staleMs old);
+ * returns TRUE if a frame was emitted */
+BOOLEAN HidppEngineFlushStaleFrame(
+    _In_ PHIDPP_ENGINE Engine, _In_ DWORD StaleMs);

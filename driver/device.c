@@ -78,7 +78,7 @@ BuildPtpReport(_In_ PDEVICE_CONTEXT ctx,
     DWORD now = GetTickCount();
 
 #define SLOT_HOLD_FRAMES 1
-#define SLOT_GRACE_MS    40   /* absent <40ms = flicker, not a lift */
+#define SLOT_GRACE_MS    80   /* absent <80ms = flicker, not a lift */
 
     /* assign/keep a stable slot per finger id */
     for (i = 0; i < Count; i++) {
@@ -348,6 +348,11 @@ ReportWatchdog(_In_ PVOID arg)
     while (WaitForSingleObject(ctx->WatchdogStop, 15) == WAIT_TIMEOUT) {
         if (ctx->Streaming && ctx->ContactsDown &&
             GetTickCount() - ctx->LastFrameTick > 25) {
+            /* a multi-packet frame whose eof got lost keeps contacts
+             * pending in the engine; deliver that partial frame first
+             * so it is not mistaken for a lift */
+            if (ctx->Engine && HidppEngineFlushStaleFrame(ctx->Engine, 15))
+                continue;
             BuildPtpReport(ctx, NULL, 0, ctx->LastButton);
             DrainManualQueue(ctx);
         }

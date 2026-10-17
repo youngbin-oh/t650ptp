@@ -79,6 +79,18 @@ struct _HIDPP_ENGINE {
     /* contact accumulation (indexed by finger id 1..15) */
     HIDPP_RAW_FINGER Active[16];
     UCHAR LastButton;
+
+    /* frame-assembly state: a frame with fingerCount>2 spans several
+     * packets and completes on its end_of_frame packet. If that packet
+     * is lost in RF the pending set would stall until the next emit -
+     * PendingTick marks when the partial frame was last touched so a
+     * stale pending set can be flushed as its own frame. LastRawTick
+     * feeds the conn-event health check. FrameLock guards both plus
+     * Active[] so the watchdog thread can flush safely. */
+    DWORD PendingTick;
+    DWORD LastRawTick;
+    CRITICAL_SECTION FrameLock;
+    int    QuietScans;       /* suppress per-ping scan logs after N fails */
 };
 
 #define LOG(...) T650Log(__VA_ARGS__)
@@ -375,14 +387,46 @@ Ping(PHIDPP_ENGINE e, int rx, UCHAR dev, UCHAR *resp, DWORD respLen)
  * whole frame fits in one packet (finger_count <= 2).
  * Mirrors kernel wtp semantics: each emitted frame is the COMPLETE
  * contact set; contacts absent from the set are released.
+ *
+ * CALLER holds e->FrameLock.
  */
+static VOID
+EmitFrame(PHIDPP_ENGINE e, UCHAR button)
+{
+    HIDPP_RAW_FINGER list[5];
+    UCHAR n = 0;
+    int i;
+    for (i = 0; i < 16 && n < 5; i++)
+        if (e->Active[i].ContactStatus)
+            list[n++] = e->Active[i];
+    memset(e->Active, 0, sizeof(e->Active));
+    e->PendingTick = 0;
+    e->FrameCb(e->Context, list, n, button);
+}
+
+/* packets of one frame arrive back-to-back (~2-4ms apart) while frames
+ * themselves are ~18ms apart at 55fps; a pending set older than this is
+ * an eof-loss, not mid-frame accumulation */
+#define FRAME_STALE_MS 15
+
 static VOID
 OnRawReport(PHIDPP_ENGINE e, const UCHAR *p16)
 {
     UCHAR eof = p16[8] & 1;
     UCHAR fingerCount = p16[15] & 0x0F;
     UCHAR button = (p16[8] >> 2) & 1;
+    int dirty = 0;
     int i;
+    DWORD now = GetTickCount();
+
+    EnterCriticalSection(&e->FrameLock);
+    e->LastRawTick = now;
+
+    /* the previous frame's eof packet was lost if its pending set is
+     * stale - flush it as its own frame instead of merging into this
+     * packet's frame or leaving it to stall the emit path */
+    if (e->PendingTick && now - e->PendingTick > FRAME_STALE_MS)
+        EmitFrame(e, e->LastButton);
 
     if (fingerCount) {
         for (i = 0; i < 2; i++) {
@@ -398,6 +442,7 @@ OnRawReport(PHIDPP_ENGINE e, const UCHAR *p16)
 
             if (!fg.FingerId || fg.ContactType)
                 continue;                 /* empty slot or palm */
+            dirty = 1;
             if (fg.ContactStatus)
                 e->Active[fg.FingerId & 0x0F] = fg;
             else
@@ -406,16 +451,27 @@ OnRawReport(PHIDPP_ENGINE e, const UCHAR *p16)
     }
     e->LastButton = button;
 
-    if (eof || fingerCount <= 2) {
-        HIDPP_RAW_FINGER list[5];
-        UCHAR n = 0;
-        for (i = 0; i < 16 && n < 5; i++) {
-            if (e->Active[i].ContactStatus)
-                list[n++] = e->Active[i];
-        }
-        memset(e->Active, 0, sizeof(e->Active));
-        e->FrameCb(e->Context, list, n, button);
+    if (eof || fingerCount <= 2)
+        EmitFrame(e, button);
+    else if (dirty)
+        e->PendingTick = now;             /* partial frame awaiting eof */
+    LeaveCriticalSection(&e->FrameLock);
+}
+
+/* flush a pending partial frame whose eof packet never came (call from
+ * the report watchdog before synthesizing stream-silence all-up) */
+BOOLEAN
+HidppEngineFlushStaleFrame(_In_ PHIDPP_ENGINE e, _In_ DWORD staleMs)
+{
+    BOOLEAN emitted = FALSE;
+    EnterCriticalSection(&e->FrameLock);
+    if (e->PendingTick && GetTickCount() - e->PendingTick >= staleMs) {
+        EmitFrame(e, e->LastButton);
+        emitted = TRUE;
+        LOG(L"eof lost - flushed stale frame");
     }
+    LeaveCriticalSection(&e->FrameLock);
+    return emitted;
 }
 
 static VOID
@@ -438,12 +494,17 @@ DispatchAsync(PHIDPP_ENGINE e, PDJ_CHANNEL ch, const UCHAR *r, DWORD len)
     }
     /* DJ connection notifications arrive on the short channel. Only our
      * own device index matters - other paired devices' link flapping must
-     * not restart the pipeline, and pad wake events are debounced. */
+     * not restart the pipeline. A full reinit costs ~1s of dead stream,
+     * so an event while raw frames are still arriving is noise (link-
+     * level reconnect that kept the raw channel alive); only a dead
+     * stream actually needs reinit. */
     if (r[2] == 0x41 || r[2] == 0x40 || r[2] == 0x42) {
         if (r[1] == e->DevIndex && e->DevIndex) {
             static DWORD last;
             DWORD now = GetTickCount();
             LOG(L"DJ connection event %02x dev=%02x", r[2], r[1]);
+            if (now - e->LastRawTick < 500)
+                return;                       /* stream healthy */
             if (now - last > 5000) {
                 last = now;
                 SetEvent(e->ReinitEvent);
@@ -469,7 +530,8 @@ ChannelReader(PVOID arg)
             err = GetLastError();
             if (err != ERROR_IO_PENDING) {
                 if (err == ERROR_DEVICE_NOT_CONNECTED || err == ERROR_INVALID_HANDLE) {
-                    LOG(L"reader kind=%d open dead err=%lu", c->Kind, err);
+                    if (!e->ReadersStopping)
+                        LOG(L"reader kind=%d open dead err=%lu", c->Kind, err);
                     goto dead;
                 }
                 Sleep(20);
@@ -482,7 +544,10 @@ ChannelReader(PVOID arg)
             continue;   /* idle timeout is fine, keep looping */
         if (!GetOverlappedResult(c->H, &c->OvR, &rd, FALSE)) {
             err = GetLastError();
-            LOG(L"reader kind=%d dead err=%lu", c->Kind, err);
+            /* err 995 = aborted by our own StopReaders - expected, quiet;
+             * a real channel death still gets logged below */
+            if (err != 995 || !e->ReadersStopping)
+                LOG(L"reader kind=%d dead err=%lu", c->Kind, err);
             goto dead;
         }
         if (rd < 4)
@@ -593,17 +658,19 @@ FindTouchpad(PHIDPP_ENGINE e)
         if (!ChannelFor(e, HIDPP_RID_SHORT, (int)rx) ||
             !ChannelFor(e, HIDPP_RID_LONG, (int)rx))
             continue;   /* receiver lacks the command channels */
-        if (e->ReceiverCount > 1)
+        if (e->ReceiverCount > 1 && !e->QuietScans)
             LOG(L"scanning receiver %lu", rx);
         for (dev = 1; dev <= 6; dev++) {
             int p;
             memset(resp, 0, sizeof(resp));
             p = Ping(e, (int)rx, dev, resp, sizeof(resp));
             if (p <= 0) {
-                LOG(L"ping rx%lu dev%u -> %d", rx, dev, p);
+                if (!e->QuietScans)
+                    LOG(L"ping rx%lu dev%u -> %d", rx, dev, p);
                 continue;
             }
-            LOG(L"ping rx%lu dev%u ok proto=%u.%u", rx, dev, resp[4], resp[5]);
+            if (!e->QuietScans)
+                LOG(L"ping rx%lu dev%u ok proto=%u.%u", rx, dev, resp[4], resp[5]);
             /* resp[4..5] = protocol major/minor for FAP echo */
             {
                 int fidx = GetFeatureIndex(e, (int)rx, dev, FEAT_TOUCHPAD_RAW);
@@ -657,6 +724,7 @@ static DWORD WINAPI
 WorkerThread(PVOID arg)
 {
     PHIDPP_ENGINE e = (PHIDPP_ENGINE)arg;
+    int scanFails = 0;
 
     while (WaitForSingleObject(e->StopEvent, 0) != WAIT_OBJECT_0) {
         if (OpenReceivers(e) != STATUS_SUCCESS) {
@@ -666,15 +734,25 @@ WorkerThread(PVOID arg)
         }
         StartReaders(e);
 
+        /* after a few consecutive failed scans the per-ping detail is
+         * pure noise (idle pad/unplugged receiver can last for hours) */
+        e->QuietScans = (scanFails >= 3);
         e->DevIndex = FindTouchpad(e);
         if (!e->DevIndex || !GetRawInfo(e, e->ActiveReceiver, e->DevIndex, e->RawFeatureIndex)) {
+            scanFails++;
             StopReaders(e);
             CloseReceivers(e);
             WaitForSingleObject(e->StopEvent, 3000);
             continue;
         }
+        scanFails = 0;
+        e->QuietScans = 0;
 
+        EnterCriticalSection(&e->FrameLock);
         memset(e->Active, 0, sizeof(e->Active));
+        e->PendingTick = 0;
+        e->LastRawTick = 0;
+        LeaveCriticalSection(&e->FrameLock);
         if (!SetRawState(e, e->ActiveReceiver, e->DevIndex, e->RawFeatureIndex, TRUE)) {
             StopReaders(e);
             CloseReceivers(e);
@@ -727,6 +805,7 @@ HidppEngineCreate(_Out_ PHIDPP_ENGINE *Engine,
     e->ReinitEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     e->CmdEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
     InitializeCriticalSection(&e->CmdLock);
+    InitializeCriticalSection(&e->FrameLock);
     *Engine = e;
     return STATUS_SUCCESS;
 }
@@ -781,6 +860,7 @@ HidppEngineDestroy(_In_ PHIDPP_ENGINE Engine)
     HidppEngineStop(Engine);
     StopReaders(Engine);
     DeleteCriticalSection(&Engine->CmdLock);
+    DeleteCriticalSection(&Engine->FrameLock);
     if (Engine->StopEvent) CloseHandle(Engine->StopEvent);
     if (Engine->ReinitEvent) CloseHandle(Engine->ReinitEvent);
     if (Engine->CmdEvent) CloseHandle(Engine->CmdEvent);
