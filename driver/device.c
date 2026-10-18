@@ -80,24 +80,55 @@ BuildPtpReport(_In_ PDEVICE_CONTEXT ctx,
 #define SLOT_HOLD_FRAMES 1
 #define SLOT_GRACE_MS    80   /* absent <80ms = flicker, not a lift */
 
+    /* slot assignment, emission and fifo share ReportLock: the reader
+     * callback and the release watchdog both reach the static slot
+     * state and an unlocked read/modify there produced phantom and
+     * dropped contacts on some machines */
+    EnterCriticalSection(&ctx->ReportLock);
+
     /* assign/keep a stable slot per finger id */
     for (i = 0; i < Count; i++) {
         UCHAR fid = contacts[i].FingerId;
+        int steal = -1;
+        DWORD stealElapsed = 0;
         for (s = 0; s < PTP_MAX_CONTACTS; s++)
             if (slotOwner[s] == fid)
                 break;
         if (s >= PTP_MAX_CONTACTS) {
-            for (s = 0; s < PTP_MAX_CONTACTS; s++)
-                if (!slotOwner[s]) {
-                    slotOwner[s] = fid;
-                    /* never reuse a Contact Identifier across separate
-                     * touches - Windows merges a re-down of the same id
-                     * into the previous contact (cursor jumps, the tap
-                     * is not counted), so issue a fresh id each time */
-                    slotCid[s] = nextCid++;
-                    if (nextCid > 0x00FFFFFF) nextCid = 1;
-                    break;
+            /* the frame's id set changed: prefer stealing the oldest
+             * grace-held slot whose owner vanished over opening a fresh
+             * slot, or a held ghost and a new slot report one extra
+             * contact for the whole grace window (observed phantom 5th
+             * contact out of a 3-finger gesture) */
+            int t;
+            for (s = 0; s < PTP_MAX_CONTACTS; s++) {
+                UCHAR o = slotOwner[s];
+                int gone = 1;
+                if (!o) continue;
+                for (t = 0; t < Count; t++)
+                    if (contacts[t].FingerId == o) { gone = 0; break; }
+                if (gone && slotHold[s] > 0 &&
+                    now - slotSeenTick[s] < SLOT_GRACE_MS &&
+                    (steal < 0 || now - slotSeenTick[s] > stealElapsed)) {
+                    steal = s; stealElapsed = now - slotSeenTick[s];
                 }
+            }
+            if (steal >= 0) {
+                s = steal;
+                slotOwner[s] = fid;    /* keep slotCid: continuity */
+            } else {
+                for (s = 0; s < PTP_MAX_CONTACTS; s++)
+                    if (!slotOwner[s]) {
+                        slotOwner[s] = fid;
+                        /* never reuse a Contact Identifier across separate
+                         * touches - Windows merges a re-down of the same id
+                         * into the previous contact (cursor jumps, the tap
+                         * is not counted), so issue a fresh id each time */
+                        slotCid[s] = nextCid++;
+                        if (nextCid > 0x00FFFFFF) nextCid = 1;
+                        break;
+                    }
+            }
         }
         if (s < PTP_MAX_CONTACTS) {
             seen[s] = 1;
@@ -199,40 +230,25 @@ BuildPtpReport(_In_ PDEVICE_CONTEXT ctx,
     buf[1 + PTP_MAX_CONTACTS * PTP_CONTACT_LEN + 2] = out;
     buf[1 + PTP_MAX_CONTACTS * PTP_CONTACT_LEN + 3] = Button;
 
-    /* enqueue - never overwrite an undelivered report, or contact
-     * down/up transitions get lost (stuck drags, tap jumps).
-     * On overflow drop the oldest report only if it is a pure
-     * motion update (same tip mask/count/button as its successor). */
-    EnterCriticalSection(&ctx->ReportLock);
+    /* enqueue - state always reflects the newest built report.
+     * On overflow drop the OLDEST queued report: contacts absent from
+     * a later frame are released anyway, so losing an old frame cannot
+     * wedge a stuck contact the way losing a fresh release can. */
     memcpy(ctx->LatestReport, buf, sizeof(buf));
     ctx->HaveLatest = TRUE;
     ctx->LastFrameTick = GetTickCount();
     ctx->ContactsDown = (active > 0);
     ctx->LastButton = Button;
-    if (ctx->FifoCount == 16) {
-        UCHAR *oldest = ctx->ReportFifo[ctx->FifoHead];
-        UCHAR *next = ctx->ReportFifo[(ctx->FifoHead + 1) & 0x0F];
-        UCHAR tipsOldest = 0, tipsNext = 0;
-        int t;
-        for (t = 0; t < PTP_MAX_CONTACTS; t++) {
-            tipsOldest |= (oldest[1 + t * PTP_CONTACT_LEN] & 0x02) ? (1 << t) : 0;
-            tipsNext |= (next[1 + t * PTP_CONTACT_LEN] & 0x02) ? (1 << t) : 0;
-        }
-        if (tipsOldest == tipsNext &&
-            oldest[48] == next[48] && oldest[49] == next[49]) {
-            ctx->FifoHead = (UCHAR)((ctx->FifoHead + 1) & 0x0F);
-            ctx->FifoCount--;
-        } else {
-            /* a transition is still queued - keep it; drop the new
-             * motion frame instead of overwriting a pending release */
-            LeaveCriticalSection(&ctx->ReportLock);
-            return;
-        }
+    if (ctx->FifoCount == PTP_FIFO_SIZE) {
+        static ULONG drops;
+        if (++drops % 64 == 1)
+            T650Log(L"fifo overflow - dropping oldest (%lu total)", drops);
+        ctx->FifoHead = (UCHAR)((ctx->FifoHead + 1) & PTP_FIFO_MASK);
+        ctx->FifoCount--;
     }
-    memcpy(ctx->ReportFifo[(ctx->FifoHead + ctx->FifoCount) & 0x0F],
+    memcpy(ctx->ReportFifo[(ctx->FifoHead + ctx->FifoCount) & PTP_FIFO_MASK],
            buf, sizeof(buf));
     ctx->FifoCount++;
-    LeaveCriticalSection(&ctx->ReportLock);
 
     /* log only state transitions (down/up/count/button) - quiet enough
      * to keep on always, enough to replay what Windows received */
@@ -256,6 +272,7 @@ BuildPtpReport(_In_ PDEVICE_CONTEXT ctx,
             T650Log(L"tx motion cnt=%u tips=%02x", active, tips);
         }
     }
+    LeaveCriticalSection(&ctx->ReportLock);
 }
 
 /* copy bytes into a request's output buffer (METHOD_NEITHER+Copy safe) */
@@ -301,7 +318,18 @@ DrainManualQueue(_In_ PDEVICE_CONTEXT ctx)
         }
         status = RequestCopyFromBuffer(
             req, ctx->ReportFifo[ctx->FifoHead], PTP_INPUT_REPORT_LEN);
-        ctx->FifoHead = (UCHAR)((ctx->FifoHead + 1) & 0x0F);
+        /* track what Windows actually received: the release watchdog
+         * must gate on the delivered tip state, not on what we last
+         * built - a dropped release otherwise leaves a contact stuck */
+        {
+            UCHAR *rep = ctx->ReportFifo[ctx->FifoHead];
+            UCHAR tips = 0;
+            int t;
+            for (t = 0; t < PTP_MAX_CONTACTS; t++)
+                if (rep[1 + t * PTP_CONTACT_LEN] & 0x02) tips = 1;
+            InterlockedExchange(&ctx->VisibleContactsDown, tips);
+        }
+        ctx->FifoHead = (UCHAR)((ctx->FifoHead + 1) & PTP_FIFO_MASK);
         ctx->FifoCount--;
         LeaveCriticalSection(&ctx->ReportLock);
 
@@ -346,7 +374,10 @@ ReportWatchdog(_In_ PVOID arg)
 {
     PDEVICE_CONTEXT ctx = (PDEVICE_CONTEXT)arg;
     while (WaitForSingleObject(ctx->WatchdogStop, 15) == WAIT_TIMEOUT) {
-        if (ctx->Streaming && ctx->ContactsDown &&
+        /* gate on the last DELIVERED tip state: if a release report
+         * was ever lost before delivery, Windows still sees a contact
+         * down and only this watchdog can synthesize the all-up */
+        if (ctx->Streaming && ctx->VisibleContactsDown &&
             GetTickCount() - ctx->LastFrameTick > 25) {
             /* a multi-packet frame whose eof got lost keeps contacts
              * pending in the engine; deliver that partial frame first
@@ -480,11 +511,11 @@ HandleSetFeature(_In_ PDEVICE_CONTEXT ctx, _In_ HID_XFER_PACKET *pkt)
             memcpy(ctx->LatestReport, pkt->reportBuffer + 2,
                    PTP_INPUT_REPORT_LEN);
             ctx->HaveLatest = TRUE;
-            if (ctx->FifoCount == 16) {
-                ctx->FifoHead = (UCHAR)((ctx->FifoHead + 1) & 0x0F);
+            if (ctx->FifoCount == PTP_FIFO_SIZE) {
+                ctx->FifoHead = (UCHAR)((ctx->FifoHead + 1) & PTP_FIFO_MASK);
                 ctx->FifoCount--;
             }
-            memcpy(ctx->ReportFifo[(ctx->FifoHead + ctx->FifoCount) & 0x0F],
+            memcpy(ctx->ReportFifo[(ctx->FifoHead + ctx->FifoCount) & PTP_FIFO_MASK],
                    pkt->reportBuffer + 2, PTP_INPUT_REPORT_LEN);
             ctx->FifoCount++;
             LeaveCriticalSection(&ctx->ReportLock);

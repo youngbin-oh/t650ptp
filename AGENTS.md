@@ -89,6 +89,30 @@ VID_044E&PID_1218 reference device), with cursor + multi-touch + gestures.
   suppresses per-channel/per-ping logs (a sleeping pad rescans every
   3s for hours otherwise). Attach success re-enables logging.
 
+## Issue #1 code defects fixed in v1.0.0.24 (from independent reviews)
+- ChannelReader must keep exactly ONE read in flight per channel.
+  WAIT_TIMEOUT previously looped back to ResetEvent+ReadFile over a
+  still-pending overlapped - completions race, packets get lost
+  (raw gaps -> false releases). Timeout now just re-waits; stop cancels
+  and drains via GetOverlappedResult before exit.
+- BuildPtpReport slot statics (slotOwner/slotHold/slotCid/seenTick)
+  are reached by BOTH the reader frame callback and ReportWatchdog -
+  now serialized under ctx->ReportLock, which also guards the fifo.
+- FIFO grew to 64 entries; overflow drops the OLDEST report (contacts
+  absent later are released anyway, so an old frame can never wedge a
+  contact the way a lost fresh release could). State fields always
+  describe the newest built report.
+- Watchdog release gate uses VisibleContactsDown = tips actually
+  DELIVERED to Windows (set in DrainManualQueue), not what we built -
+  a dropped release still gets synthesized into all-up later.
+- Slot steal: when the frame's finger-id set changes (e.g. {1,2,3} ->
+  {1,2,4}), a new fid reuses the oldest grace-held slot whose owner
+  vanished instead of adding a slot - prevents a phantom extra contact
+  for the whole grace window (observed cnt=5 out of a 3-finger mix).
+- DJ connection events (0x40/41/42) additionally require
+  ch->Receiver == ActiveReceiver - another receiver's paired device at
+  the same slot index must not reinit our pipeline.
+
 ## Known risks / open questions
 - Real-finger frames unverified (no physical touch during bring-up).
   Watch driver.log "frame #" lines while touching.

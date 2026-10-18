@@ -11,13 +11,16 @@
 #define T650_PID 0xC650   /* private PID; avoids colliding with real C52B */
 #define T650_REV 0x0100
 
+#define PTP_FIFO_SIZE 64              /* ~1.2s of 55fps reports */
+#define PTP_FIFO_MASK (PTP_FIFO_SIZE - 1)
+
 typedef struct _DEVICE_CONTEXT {
     PHIDPP_ENGINE Engine;
     WDFQUEUE      ManualQueue;
-    CRITICAL_SECTION ReportLock;
+    CRITICAL_SECTION ReportLock;    /* guards slot state + fifo + fields */
     UCHAR         LatestReport[PTP_INPUT_REPORT_LEN]; /* last emitted, for GET_INPUT_REPORT */
     BOOLEAN       HaveLatest;
-    UCHAR         ReportFifo[16][PTP_INPUT_REPORT_LEN]; /* queued input reports */
+    UCHAR         ReportFifo[PTP_FIFO_SIZE][PTP_INPUT_REPORT_LEN]; /* queued input reports */
     UCHAR         FifoHead;   /* pop index */
     UCHAR         FifoCount;  /* queued entries */
     UCHAR         InputMode;      /* 0=mouse, 3=PTP default */
@@ -25,6 +28,7 @@ typedef struct _DEVICE_CONTEXT {
     volatile LONG Connected;
     volatile LONG Streaming;
     volatile LONG ContactsDown;   /* last emitted report had contacts */
+    volatile LONG VisibleContactsDown; /* last DELIVERED report had contacts */
     volatile LONG WatchdogRun;
     DWORD         LastFrameTick;
     UCHAR         LastButton;

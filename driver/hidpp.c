@@ -511,7 +511,10 @@ DispatchAsync(PHIDPP_ENGINE e, PDJ_CHANNEL ch, const UCHAR *r, DWORD len)
      * level reconnect that kept the raw channel alive); only a dead
      * stream actually needs reinit. */
     if (r[2] == 0x41 || r[2] == 0x40 || r[2] == 0x42) {
-        if (r[1] == e->DevIndex && e->DevIndex) {
+        /* another receiver can carry a paired device at the same slot
+         * index - only OUR receiver's event may reinit the pipeline */
+        if (r[1] == e->DevIndex && e->DevIndex &&
+            ch->Receiver == (UCHAR)e->ActiveReceiver) {
             static DWORD last;
             DWORD now = GetTickCount();
             LOG(L"DJ connection event %02x dev=%02x", r[2], r[1]);
@@ -533,27 +536,45 @@ ChannelReader(PVOID arg)
     PHIDPP_ENGINE e = ra->Engine;
     PDJ_CHANNEL c = ra->Channel;
     DWORD rd;
+    DWORD w;
+    BOOL pending = FALSE;
     HANDLE wait[2];
 
     for (;;) {
         DWORD err;
-        ResetEvent(c->OvR.hEvent);
-        if (!ReadFile(c->H, c->Buf, c->ReportLen, NULL, &c->OvR)) {
-            err = GetLastError();
-            if (err != ERROR_IO_PENDING) {
-                if (err == ERROR_DEVICE_NOT_CONNECTED || err == ERROR_INVALID_HANDLE) {
-                    if (!e->ReadersStopping)
-                        LOG(L"reader kind=%d open dead err=%lu", c->Kind, err);
-                    goto dead;
+        /* exactly ONE read in flight per channel: reissuing ReadFile on
+         * the same OVERLAPPED/buffer while a previous one is pending is
+         * explicitly forbidden - the late completion races with the new
+         * read and silently drops packets (raw gaps -> false releases) */
+        if (!pending) {
+            ResetEvent(c->OvR.hEvent);
+            if (!ReadFile(c->H, c->Buf, c->ReportLen, NULL, &c->OvR)) {
+                err = GetLastError();
+                if (err != ERROR_IO_PENDING) {
+                    if (err == ERROR_DEVICE_NOT_CONNECTED || err == ERROR_INVALID_HANDLE) {
+                        if (!e->ReadersStopping)
+                            LOG(L"reader kind=%d open dead err=%lu", c->Kind, err);
+                        goto dead;
+                    }
+                    Sleep(20);
+                    continue;
                 }
-                Sleep(20);
-                continue;
+                pending = TRUE;
             }
         }
         wait[0] = c->OvR.hEvent;
         wait[1] = e->StopEvent;
-        if (WaitForMultipleObjects(2, wait, FALSE, 3000) != WAIT_OBJECT_0)
-            continue;   /* idle timeout is fine, keep looping */
+        w = WaitForMultipleObjects(2, wait, FALSE, 3000);
+        if (w == WAIT_TIMEOUT)
+            continue;               /* read still in flight - keep waiting */
+        if (w != WAIT_OBJECT_0) {
+            /* stopping: cancel the outstanding read and drain it before
+             * the channel/overlapped get reused by the next init cycle */
+            CancelIoEx(c->H, &c->OvR);
+            GetOverlappedResult(c->H, &c->OvR, &rd, TRUE);
+            goto dead;
+        }
+        pending = FALSE;
         if (!GetOverlappedResult(c->H, &c->OvR, &rd, FALSE)) {
             err = GetLastError();
             /* err 995 = aborted by our own StopReaders - expected, quiet;
