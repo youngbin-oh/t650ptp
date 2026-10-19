@@ -1,12 +1,18 @@
 # T650Ptp — Logitech T650 as a Windows Precision Touchpad
 
-## Current verified state: 1.0.0.30 / release v1.0.5
+## Current source: 1.0.0.31 cleanup; verified functional baseline: 1.0.0.30
+
+Version 1.0.0.31 removes only the unused `HidppEngineFlushStaleFrame`
+declaration/function and the `LastCompletionTick`, `VisibleContactsDown`,
+and `MaxCompletionMs` fields and their assignments. Host priority, contact
+processing and active latency diagnostics are unchanged. The .30 user
+test below is historical evidence, not a new physical test of .31.
 
 The affected-PC user confirmed normal operation on 2026-10-19. See
 `docs/local-1.0.0.30.md` and `docs/code-scope-1.0.0.30.md` for current
 implementation, verification and limits. The only functional .29 -> .30
 change was `UmdfHostPriority=PriorityHigh`. Preserve the verified binary
-for this release; a future runtime change needs a new DriverVer.
+for rollback; a future runtime change needs a new DriverVer.
 
 The older investigation notes below are historical. In particular,
 grace-held contacts, slot stealing, partial stale-frame emission, the

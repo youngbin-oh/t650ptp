@@ -90,7 +90,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $stage
     }
     New-Item -ItemType Directory -Path "$stage\docs" | Out-Null
-    foreach ($name in 'local-1.0.0.30.md', 'code-scope-1.0.0.30.md') {
+    foreach ($name in 'local-1.0.0.30.md', 'code-scope-1.0.0.30.md', 'cleanup-1.0.0.31.md') {
         Copy-Item -LiteralPath (Join-Path "$PSScriptRoot\docs" $name) -Destination "$stage\docs\"
     }
     Compress-Archive -Path "$stage\*" -DestinationPath "$dist\T650Ptp.zip" -Force

@@ -410,14 +410,6 @@ OnRawReport(PHIDPP_ENGINE e, const UCHAR *p16)
     LeaveCriticalSection(&e->FrameLock);
 }
 
-/* Partial frames must not be reinterpreted as a complete smaller set.
- * Timestamp changes retire them; transport timeout handles silence. */
-BOOLEAN HidppEngineFlushStaleFrame(_In_ PHIDPP_ENGINE e, _In_ DWORD staleMs)
-{
-    UNREFERENCED_PARAMETER(e); UNREFERENCED_PARAMETER(staleMs);
-    return FALSE;
-}
-
 static VOID
 DispatchAsync(PHIDPP_ENGINE e, PDJ_CHANNEL ch, const UCHAR *r, DWORD len)
 {

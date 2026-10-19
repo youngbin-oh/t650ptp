@@ -32,15 +32,12 @@ typedef struct _DEVICE_CONTEXT {
     NTSTATUS      LastRetrieveStatus;
     BOOLEAN       CompletionActive;
     DWORD         CompletionStartTick;
-    DWORD         LastCompletionTick;
-    DWORD         MaxCompletionMs;
     DWORD         LastStallLogTick;
     UCHAR         InputMode;      /* 0=mouse, 3=PTP default */
     UCHAR         SwitchState;    /* surface|button switches, default 3 */
     volatile LONG Connected;
     volatile LONG Streaming;
     volatile LONG ContactsDown;   /* last emitted report had contacts */
-    volatile LONG VisibleContactsDown; /* last DELIVERED report had contacts */
     volatile LONG WatchdogRun;
     DWORD         LastFrameTick;
     UCHAR         LastButton;

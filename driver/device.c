@@ -53,7 +53,7 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
                              &attributes, &config,
                              WDF_NO_HANDLE);
     T650Log(L"WdfDriverCreate status=0x%08x", status);
-    T650Log(L"build 1.0.0.30: input host priority plus read latency diagnostics");
+    T650Log(L"build 1.0.0.31: remove unused helper and state; input diagnostics retained");
     return status;
 }
 
@@ -179,7 +179,6 @@ DrainManualQueue(_In_ PDEVICE_CONTEXT ctx)
                         ctx->DeliveredCount + 1, PtpTips(entry->report),
                         entry->report[48], entry->report[49], age, ctx->Reports.count);
             memcpy(ctx->DeliveredReport, entry->report, PTP_INPUT_REPORT_LEN);
-            ctx->VisibleContactsDown = PtpTips(entry->report) != 0;
             ctx->DeliveredCount++;
             ctx->Reports.head = (ctx->Reports.head + 1) % CORE_QUEUE_SIZE;
             ctx->Reports.count--;
@@ -194,8 +193,6 @@ DrainManualQueue(_In_ PDEVICE_CONTEXT ctx)
         completeMs = GetTickCount() - completeStart;
         EnterCriticalSection(&ctx->ReportLock);
         ctx->CompletionActive = FALSE;
-        ctx->LastCompletionTick = GetTickCount();
-        if (completeMs > ctx->MaxCompletionMs) ctx->MaxCompletionMs = completeMs;
         if (completeMs >= 50)
             T650Log(L"read completion blocked %lums seq=%lu reads=%lu queue=%u thread=%lu",
                     completeMs, ctx->DeliveredCount, ctx->ReadRequests,
@@ -279,7 +276,7 @@ FillVendorStatus(_In_ PDEVICE_CONTEXT ctx, _Out_writes_(64) UCHAR *buf)
     buf[1] = (UCHAR)ctx->Connected;      /* 0/1 */
     buf[2] = ctx->Streaming ? 0x02 : 0;
     memcpy(buf + 4, "T650PTP", 7);
-    buf[12] = 30;
+    buf[12] = 31;
     /* [16..47] = active receiver instance key (UTF-16), e.g.
      * "7&2641d9f8&1" - lets the installer find WHICH Unifying dongle
      * owns the T650 so only that one's cooked interface is disabled */

@@ -1,5 +1,9 @@
 # Code scope in the verified 1.0.0.30 package
 
+This document describes the v1.0.5 / .30 baseline. The four inactive
+remnants identified below were removed in .31; active latency diagnostics
+were retained. See [the cleanup record](cleanup-1.0.0.31.md).
+
 The observed .29 -> .30 improvement isolates one functional configuration change: `UmdfHostPriority=PriorityHigh`. It does not prove that all other changes are necessary, nor that reverting them is safe. The source and release retain the exact driver code used in the successful test.
 
 | Category | Current implementation | What the evidence supports |
