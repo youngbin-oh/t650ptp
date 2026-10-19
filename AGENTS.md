@@ -1,5 +1,19 @@
 # T650Ptp — Logitech T650 as a Windows Precision Touchpad
 
+## Current verified state: 1.0.0.30 / release v1.0.5
+
+The affected-PC user confirmed normal operation on 2026-10-19. See
+`docs/local-1.0.0.30.md` and `docs/code-scope-1.0.0.30.md` for current
+implementation, verification and limits. The only functional .29 -> .30
+change was `UmdfHostPriority=PriorityHigh`. Preserve the verified binary
+for this release; a future runtime change needs a new DriverVer.
+
+The older investigation notes below are historical. In particular,
+grace-held contacts, slot stealing, partial stale-frame emission, the
+25 ms silence release and the stated zero HQA blob are no longer the
+current implementation. The current core emits explicit releases,
+assembles coherent complete frames and preserves queued transitions.
+
 ## Goal
 Make a Logitech T650 (connected via Unifying receiver VID_046D&PID_C52B)
 appear to Windows 11 as a native Precision Touchpad (like the ERGO/Alps

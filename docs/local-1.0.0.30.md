@@ -1,4 +1,4 @@
-# Local verified build 1.0.0.30
+# Verified build 1.0.0.30 / release v1.0.5
 
 On 2026-10-19 the affected-PC user confirmed that cursor stutter and unintended gestures disappeared with this build, including continuous T650 movement while pressing Win+Tab and three-finger upward swipes.
 
@@ -20,7 +20,8 @@ Reference: https://learn.microsoft.com/en-us/windows-hardware/drivers/wdf/specif
 - With .30, the marked Win+Tab phase averaged 99.3% system CPU load. There were no logged read-demand gaps of at least 50ms, completion intervals of at least 50ms, queue-stall samples, or transport timeouts in the 49.5-second test.
 - Queue entry age alone is insufficient evidence: coalescing replaces a motion entry with newer data. Read-demand gaps and user observations were also compared.
 - Some raw empty frames occurred in the Win+Tab phase; these are not classified as ghost releases without independent physical-action evidence. The user reported no remaining malfunction during this test.
-- This is a local test-signed build, not a published release. A long-term or reboot regression test has not been claimed.
+- Release v1.0.5 packages this same locally test-signed DLL, INF, catalog and public certificate without rebuilding or re-signing them. A long-term or reboot regression test has not been claimed.
+- The directive also changes UMDF pool placement. The experiment does not distinguish CPU thread priority from pool isolation, or establish that the old v1.0.4 code with only this directive would pass.
 
 Installed package: oem53.inf, DriverVer 1.0.0.30.
 
@@ -33,6 +34,8 @@ C6155EF2D4B38BE335FA3779C77057E685E5C95B78801EE8E05817A06A48DD53
 ## Source and checks
 
 This checkout also contains the preceding .28/.29 contact-lifecycle rewrite, coherent raw-frame assembler, ordered transition-preserving queue, overlapped I/O lifetime fixes, asynchronous logging, and latency instrumentation. Those changes alone did not resolve the physical test. They remain in the tested .30 package.
+
+See [code scope and removable diagnostics](code-scope-1.0.0.30.md) for the distinction between runtime correctness changes, test tools, and cleanup candidates. No claim is made that every earlier change was necessary to fix this PC's symptom.
 
 `test-build.cmd` runs the pure C tests, optionally replays a local capture, and builds through the mounted EWDK. `package-local.ps1` signs the DLL, generates/signs its catalog, and verifies the catalog. Never reuse an already installed DriverVer for a changed binary.
 

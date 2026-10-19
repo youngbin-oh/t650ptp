@@ -9,6 +9,7 @@
 #>
 param(
     [string]$EwdkIso = "$PSScriptRoot\tools\ewdk.iso",
+    [ValidateSet('Release', 'Debug')]
     [string]$Config = "Release"
 )
 $ErrorActionPreference = 'Stop'
@@ -27,7 +28,7 @@ if (-not (Test-Path $launch)) { throw "EWDK SetupBuildEnv.cmd not found on $ewdk
 Write-Host "EWDK mounted at $ewdkDrive"
 
 # --- build ---------------------------------------------------------------
-$cmd = 'call "{0}" && cd /d "{1}" && msbuild T650Ptp.vcxproj /p:Configuration={2};Platform=x64 /m /v:m' -f $launch, $driver, $Config
+$cmd = 'call "{0}" amd64 && cd /d "{1}" && msbuild T650Ptp.vcxproj /p:Configuration={2};Platform=x64 /m /v:m' -f $launch, $driver, $Config
 cmd /c $cmd
 if ($LASTEXITCODE) { throw "msbuild failed ($LASTEXITCODE)" }
 
@@ -47,11 +48,9 @@ $env:PATH = "$toolsDir\x64;$toolsDir\x86;$env:PATH"
 
 Push-Location $dist
 try {
-    & inf2cat /driver:. /os:10_X64 /verbose
-    if ($LASTEXITCODE) { throw "inf2cat failed" }
-
     $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
-            Where-Object Subject -eq 'CN=T650PtpTest' | Select-Object -First 1
+            Where-Object { $_.Subject -eq 'CN=T650PtpTest' -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) } |
+            Sort-Object NotAfter -Descending | Select-Object -First 1
     if (-not $cert) {
         $cert = New-SelfSignedCertificate -Type CodeSigningCert `
             -Subject 'CN=T650PtpTest' -CertStoreLocation Cert:\CurrentUser\My `
@@ -60,25 +59,49 @@ try {
     }
     Export-Certificate -Cert $cert -FilePath "$dist\T650PtpTest.cer" -Force | Out-Null
 
-    & signtool sign /fd sha256 /td sha256 /tr http://timestamp.digicert.com `
-        /sha1 $cert.Thumbprint T650Ptp.dll T650Ptp.cat
-    if ($LASTEXITCODE) { Write-Warning "timestamping failed; signing without TSA"; `
-        & signtool sign /fd sha256 /sha1 $cert.Thumbprint T650Ptp.dll T650Ptp.cat }
+    function Sign-T650File([string]$Path) {
+        & signtool sign /fd sha256 /td sha256 /tr http://timestamp.digicert.com `
+            /sha1 $cert.Thumbprint $Path
+        if ($LASTEXITCODE) {
+            Write-Warning "Timestamped signing failed for $Path; retrying without TSA"
+            & signtool sign /fd sha256 /sha1 $cert.Thumbprint $Path
+        }
+        if ($LASTEXITCODE) { throw "Signing failed for $Path" }
+    }
+
+    # The catalog must hash the FINAL signed DLL. Signing the DLL after
+    # inf2cat invalidates the catalog's file hash.
+    Sign-T650File 'T650Ptp.dll'
+    & inf2cat /driver:. /os:10_X64 /verbose
+    if ($LASTEXITCODE) { throw "inf2cat failed" }
+    Sign-T650File 'T650Ptp.cat'
 }
 finally { Pop-Location }
 
 # --- release zip: scripts at root + dist\ so install.cmd works on extract ---
-$stage = "$PSScriptRoot\release-stage"
-Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force -Path "$stage\dist" | Out-Null
-Copy-Item "$dist\*" "$stage\dist\" -Force -Exclude *.zip
-Copy-Item "$PSScriptRoot\install.ps1", "$PSScriptRoot\uninstall.ps1", `
-          "$PSScriptRoot\install.cmd", "$PSScriptRoot\uninstall.cmd" `
-          -Destination $stage -Force
-$zip = "$dist\T650Ptp.zip"
-Remove-Item $zip -Force -ErrorAction SilentlyContinue
-Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
-Remove-Item $stage -Recurse -Force
+$stageParent = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'test-output'))
+$stage = Join-Path $stageParent ('release-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path "$stage\dist" -Force | Out-Null
+try {
+    foreach ($name in 'T650Ptp.dll', 'T650Ptp.inf', 'T650Ptp.cat', 'T650PtpTest.cer') {
+        Copy-Item -LiteralPath (Join-Path $dist $name) -Destination "$stage\dist\"
+    }
+    foreach ($name in 'install.ps1', 'uninstall.ps1', 'install.cmd', 'uninstall.cmd', 'README.md') {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $stage
+    }
+    New-Item -ItemType Directory -Path "$stage\docs" | Out-Null
+    foreach ($name in 'local-1.0.0.30.md', 'code-scope-1.0.0.30.md') {
+        Copy-Item -LiteralPath (Join-Path "$PSScriptRoot\docs" $name) -Destination "$stage\docs\"
+    }
+    Compress-Archive -Path "$stage\*" -DestinationPath "$dist\T650Ptp.zip" -Force
+}
+finally {
+    $resolvedStage = (Resolve-Path -LiteralPath $stage).Path
+    if ([IO.Path]::GetDirectoryName($resolvedStage) -ne $stageParent) {
+        throw "Refusing to remove a staging directory outside $stageParent"
+    }
+    Remove-Item -LiteralPath $resolvedStage -Recurse -Force
+}
 
 Write-Host "Done -> $dist"
 Get-ChildItem $dist | Format-Table Name, Length
