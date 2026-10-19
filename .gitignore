@@ -29,3 +29,6 @@ __pycache__/
 fnlock/
 install_out*.txt
 _run_install.ps1
+
+# Local replay data and test binaries
+test-output/

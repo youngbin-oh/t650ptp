@@ -24,13 +24,8 @@
 #define FN_RAW_SET_STATE   0x02   /* funcindex 2 -> byte 0x2x */
 #define EVT_RAW_XY         0x00
 
-typedef struct _HIDPP_RAW_FINGER {
-    UCHAR  ContactType;    /* 0 = finger */
-    UCHAR  ContactStatus;  /* nonzero = touching */
-    USHORT X, Y;
-    UCHAR  Z, Area;
-    UCHAR  FingerId;
-} HIDPP_RAW_FINGER, *PHIDPP_RAW_FINGER;
+#include "ptp_core.h"
+typedef PTP_FINGER HIDPP_RAW_FINGER, *PHIDPP_RAW_FINGER;
 
 typedef struct _HIDPP_RAW_FRAME {
     USHORT Timestamp;

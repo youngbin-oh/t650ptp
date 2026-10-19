@@ -20,9 +20,21 @@ typedef struct _DEVICE_CONTEXT {
     CRITICAL_SECTION ReportLock;    /* guards slot state + fifo + fields */
     UCHAR         LatestReport[PTP_INPUT_REPORT_LEN]; /* last emitted, for GET_INPUT_REPORT */
     BOOLEAN       HaveLatest;
-    UCHAR         ReportFifo[PTP_FIFO_SIZE][PTP_INPUT_REPORT_LEN]; /* queued input reports */
-    UCHAR         FifoHead;   /* pop index */
-    UCHAR         FifoCount;  /* queued entries */
+    PTP_CONTACT_STATE Contacts;
+    PTP_QUEUE     Reports;
+    BOOLEAN       DrainActive;
+    UCHAR         DeliveredReport[PTP_INPUT_REPORT_LEN];
+    ULONG         DeliveredCount;
+    ULONG         FrameCount;
+    DWORD         MaxQueueAge;
+    ULONG         ReadRequests;
+    DWORD         LastReadTick;
+    NTSTATUS      LastRetrieveStatus;
+    BOOLEAN       CompletionActive;
+    DWORD         CompletionStartTick;
+    DWORD         LastCompletionTick;
+    DWORD         MaxCompletionMs;
+    DWORD         LastStallLogTick;
     UCHAR         InputMode;      /* 0=mouse, 3=PTP default */
     UCHAR         SwitchState;    /* surface|button switches, default 3 */
     volatile LONG Connected;
@@ -40,6 +52,7 @@ typedef struct _DEVICE_CONTEXT {
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetDeviceContext)
 
 EVT_WDF_DRIVER_DEVICE_ADD   EvtDeviceAdd;
+EVT_WDF_OBJECT_CONTEXT_CLEANUP EvtDeviceCleanup;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtIoDeviceControl;
 EVT_WDF_DEVICE_D0_ENTRY     EvtDeviceD0Entry;
 EVT_WDF_DEVICE_D0_EXIT      EvtDeviceD0Exit;

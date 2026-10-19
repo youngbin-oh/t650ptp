@@ -66,6 +66,9 @@ Needs=WUDFRD_LowerFilter.NT.Filters
 [T650Ptp.NT.Wdf]
 UmdfService="T650Ptp", T650Ptp_Install
 UmdfServiceOrder=T650Ptp
+; Touch input must remain responsive while desktop animations consume CPU.
+; Supported for latency-sensitive HID input clients since UMDF 2.15.
+UmdfHostPriority=PriorityHigh
 UmdfKernelModeClientPolicy=AllowKernelModeClients
 UmdfFileObjectPolicy=AllowNullAndUnknownFileObjects
 UmdfMethodNeitherAction=Copy

@@ -31,18 +31,29 @@ DllMain(_In_ HINSTANCE inst, _In_ DWORD reason, _In_opt_ PVOID reserved)
 }
 
 DRIVER_INITIALIZE DriverEntry;
+EVT_WDF_OBJECT_CONTEXT_CLEANUP EvtDriverCleanup;
+
+VOID EvtDriverCleanup(_In_ WDFOBJECT Object)
+{
+    UNREFERENCED_PARAMETER(Object);
+    T650LogShutdown();
+}
 
 NTSTATUS
 DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     NTSTATUS status;
     WDF_DRIVER_CONFIG config;
+    WDF_OBJECT_ATTRIBUTES attributes;
 
     WDF_DRIVER_CONFIG_INIT(&config, EvtDeviceAdd);
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.EvtCleanupCallback = EvtDriverCleanup;
     status = WdfDriverCreate(DriverObject, RegistryPath,
-                             WDF_NO_OBJECT_ATTRIBUTES, &config,
+                             &attributes, &config,
                              WDF_NO_HANDLE);
     T650Log(L"WdfDriverCreate status=0x%08x", status);
+    T650Log(L"build 1.0.0.30: input host priority plus read latency diagnostics");
     return status;
 }
 
@@ -59,219 +70,54 @@ DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
  *   [46:47] scantime le (100us) ; [48] count ; [49] buttons
  * Stable slot assignment keeps per-finger identity across frames.
  */
+/* ReportLock serializes the pure contact/queue core. Complete frames
+ * change contacts immediately; transport silence is handled separately.
+ * No synthetic positions, ID stealing, or resurrection after tip-up. */
 VOID
 BuildPtpReport(_In_ PDEVICE_CONTEXT ctx,
                _In_reads_opt_(Count) PHIDPP_RAW_FINGER contacts,
                _In_ UCHAR Count, _In_ UCHAR Button)
 {
-    UCHAR buf[PTP_INPUT_REPORT_LEN];
-    static UCHAR  slotOwner[PTP_MAX_CONTACTS];  /* finger id per slot, 0=free */
-    static UCHAR  slotHold[PTP_MAX_CONTACTS];   /* releasable flag for a vanished fid */
-    static USHORT slotX[PTP_MAX_CONTACTS], slotY[PTP_MAX_CONTACTS];
-    static ULONG  slotCid[PTP_MAX_CONTACTS];    /* reported Contact Identifier */
-    static ULONG  nextCid = 1;                  /* fresh id per new contact */
-    static DWORD  slotSeenTick[PTP_MAX_CONTACTS]; /* GetTickCount of last frame containing the fid */
-    UCHAR seen[PTP_MAX_CONTACTS] = {0};
-    UCHAR i, active = 0, out = 0;
-    int s;
-    USHORT scanTime;
-    DWORD now = GetTickCount();
-
-#define SLOT_HOLD_FRAMES 1
-#define SLOT_GRACE_MS    80   /* absent <80ms = flicker, not a lift */
-
-    /* slot assignment, emission and fifo share ReportLock: the reader
-     * callback and the release watchdog both reach the static slot
-     * state and an unlocked read/modify there produced phantom and
-     * dropped contacts on some machines */
+    UCHAR reports[2][PTP_INPUT_REPORT_LEN];
+    unsigned nr, i;
+    LARGE_INTEGER qpc;
+    DWORD now;
+    USHORT scan;
     EnterCriticalSection(&ctx->ReportLock);
-
-    /* assign/keep a stable slot per finger id */
-    for (i = 0; i < Count; i++) {
-        UCHAR fid = contacts[i].FingerId;
-        int steal = -1;
-        DWORD stealElapsed = 0;
-        for (s = 0; s < PTP_MAX_CONTACTS; s++)
-            if (slotOwner[s] == fid)
-                break;
-        if (s >= PTP_MAX_CONTACTS) {
-            /* the frame's id set changed: prefer stealing the oldest
-             * grace-held slot whose owner vanished over opening a fresh
-             * slot, or a held ghost and a new slot report one extra
-             * contact for the whole grace window (observed phantom 5th
-             * contact out of a 3-finger gesture) */
-            int t;
-            for (s = 0; s < PTP_MAX_CONTACTS; s++) {
-                UCHAR o = slotOwner[s];
-                int gone = 1;
-                if (!o) continue;
-                for (t = 0; t < Count; t++)
-                    if (contacts[t].FingerId == o) { gone = 0; break; }
-                if (gone && slotHold[s] > 0 &&
-                    now - slotSeenTick[s] < SLOT_GRACE_MS &&
-                    (steal < 0 || now - slotSeenTick[s] > stealElapsed)) {
-                    steal = s; stealElapsed = now - slotSeenTick[s];
-                }
-            }
-            if (steal >= 0) {
-                s = steal;
-                slotOwner[s] = fid;    /* keep slotCid: continuity */
-            } else {
-                for (s = 0; s < PTP_MAX_CONTACTS; s++)
-                    if (!slotOwner[s]) {
-                        slotOwner[s] = fid;
-                        /* never reuse a Contact Identifier across separate
-                         * touches - Windows merges a re-down of the same id
-                         * into the previous contact (cursor jumps, the tap
-                         * is not counted), so issue a fresh id each time */
-                        slotCid[s] = nextCid++;
-                        if (nextCid > 0x00FFFFFF) nextCid = 1;
-                        break;
-                    }
-            }
-        }
-        if (s < PTP_MAX_CONTACTS) {
-            seen[s] = 1;
-            slotHold[s] = SLOT_HOLD_FRAMES;
-            slotSeenTick[s] = now;
+    now = GetTickCount();
+    QueryPerformanceCounter(&qpc);
+    scan = (USHORT)((qpc.QuadPart * 10000 / ctx->PerfFreq.QuadPart) & 0xffff);
+    nr = PtpUpdate(&ctx->Contacts, contacts, Count, Button, scan, reports);
+    for (i = 0; i < nr; i++) {
+        if (!PtpQueuePush(&ctx->Reports, reports[i], now)) {
+            UCHAR release[PTP_INPUT_REPORT_LEN], ignored[2][PTP_INPUT_REPORT_LEN];
+            unsigned k;
+            T650Log(L"queue transition overflow: explicit release + new contact session");
+            memcpy(release, ctx->DeliveredReport, sizeof(release));
+            release[0] = RID_TOUCH_INPUT; release[49] = 0;
+            for (k = 0; k < release[48] && k < PTP_MAX_CONTACTS; k++)
+                release[1 + k * PTP_CONTACT_LEN] &= (UCHAR)~2;
+            release[46] = (UCHAR)scan; release[47] = (UCHAR)(scan >> 8);
+            ctx->Reports.head = ctx->Reports.count = 0;
+            ctx->Reports.havePrevious = 0;
+            PtpQueuePush(&ctx->Reports, release, now);
+            PtpUpdate(&ctx->Contacts, NULL, 0, 0, scan, ignored);
+            nr = PtpUpdate(&ctx->Contacts, contacts, Count, Button,
+                           (USHORT)(scan + 1), reports);
+            for (k = 0; k < nr; k++) PtpQueuePush(&ctx->Reports, reports[k], now);
+            break;
         }
     }
-
-    /* Release is time-based: the pad sporadically emits fingerless or
-     * all-invalid packets mid-drag (cursor jumps/gesture resets if those
-     * release the contacts), AND trickles empty packets for hundreds of
-     * ms after a real lift (a hold counter drained per packet delays the
-     * release and kills tap detection). A slot absent for less than
-     * SLOT_GRACE_MS keeps reporting tip-down at its last coords; only
-     * sustained absence counts as a lift. This single gate covers
-     * Count==0 trickle frames, mid-drag flicker, and watchdog-synthesized
-     * empty frames after RF gaps alike. */
-
-    memset(buf, 0, sizeof(buf));
-    buf[0] = RID_TOUCH_INPUT;
-
-    /* Compact layout: live contacts always fill positions 0..n-1, each
-     * keeping its owner-slot Contact Identifier. Released contacts are
-     * emitted once as tip=0 records AND counted in ContactCount for that
-     * frame - the documented release pattern makes the "up" edge visible
-     * inside reported data instead of contacts silently vanishing. */
-    {
-        for (s = 0; s < PTP_MAX_CONTACTS && out < PTP_MAX_CONTACTS; s++) {
-            UCHAR *p;
-            UCHAR fid = slotOwner[s];
-            if (!fid) continue;
-
-            if (seen[s]) {
-                for (i = 0; i < Count; i++) {
-                    if (contacts[i].FingerId == fid) {
-                        USHORT x = contacts[i].X;
-                        USHORT y = (USHORT)(T650_Y_LOGICAL_MAX - contacts[i].Y);
-                        if (x > T650_X_LOGICAL_MAX) x = T650_X_LOGICAL_MAX;
-                        if (y > T650_Y_LOGICAL_MAX) y = T650_Y_LOGICAL_MAX;
-                        p = buf + 1 + out * PTP_CONTACT_LEN;
-                        p[0] = 0x03;                    /* conf+tip */
-                        *(ULONG *)(p + 1) = slotCid[s];
-                        p[5] = (UCHAR)(x & 0xFF);
-                        p[6] = (UCHAR)(x >> 8);
-                        p[7] = (UCHAR)(y & 0xFF);
-                        p[8] = (UCHAR)(y >> 8);
-                        slotX[s] = x; slotY[s] = y;
-                        out++; active++;
-                        break;
-                    }
-                }
-            } else {
-                /* absent this frame */
-                if (slotHold[s] > 0 && now - slotSeenTick[s] < SLOT_GRACE_MS) {
-                    /* grace window: keep it down at last coords so the
-                     * id survives and gestures do not reset */
-                    p = buf + 1 + out * PTP_CONTACT_LEN;
-                    p[0] = 0x03;
-                    *(ULONG *)(p + 1) = slotCid[s];
-                    p[5] = (UCHAR)(slotX[s] & 0xFF);
-                    p[6] = (UCHAR)(slotX[s] >> 8);
-                    p[7] = (UCHAR)(slotY[s] & 0xFF);
-                    p[8] = (UCHAR)(slotY[s] >> 8);
-                    out++; active++;
-                } else {
-                    slotHold[s] = 0;   /* sustained absence = real lift */
-                }
-            }
-        }
-        /* one-shot release records for slots that just expired */
-        for (s = 0; s < PTP_MAX_CONTACTS && out < PTP_MAX_CONTACTS; s++) {
-            UCHAR *p;
-            if (!slotOwner[s] || seen[s] || slotHold[s] > 0) continue;
-            p = buf + 1 + out * PTP_CONTACT_LEN;
-            p[0] = 0x01;                     /* conf=1, tip=0: released id */
-            *(ULONG *)(p + 1) = slotCid[s];
-            p[5] = (UCHAR)(slotX[s] & 0xFF);
-            p[6] = (UCHAR)(slotX[s] >> 8);
-            p[7] = (UCHAR)(slotY[s] & 0xFF);
-            p[8] = (UCHAR)(slotY[s] >> 8);
-            slotOwner[s] = 0;
-            out++;
-        }
-    }
-
-    {
-        LARGE_INTEGER qpc;
-        QueryPerformanceCounter(&qpc);
-        if (ctx->PerfFreq.QuadPart == 0)
-            QueryPerformanceFrequency(&ctx->PerfFreq);
-        if (ctx->PerfFreq.QuadPart)
-            scanTime = (USHORT)((qpc.QuadPart * 10000 /
-                                 ctx->PerfFreq.QuadPart) & 0xFFFF);
-        else
-            scanTime = 0;
-    }
-    buf[1 + PTP_MAX_CONTACTS * PTP_CONTACT_LEN] = (UCHAR)(scanTime & 0xFF);
-    buf[1 + PTP_MAX_CONTACTS * PTP_CONTACT_LEN + 1] = (UCHAR)(scanTime >> 8);
-    buf[1 + PTP_MAX_CONTACTS * PTP_CONTACT_LEN + 2] = out;
-    buf[1 + PTP_MAX_CONTACTS * PTP_CONTACT_LEN + 3] = Button;
-
-    /* enqueue - state always reflects the newest built report.
-     * On overflow drop the OLDEST queued report: contacts absent from
-     * a later frame are released anyway, so losing an old frame cannot
-     * wedge a stuck contact the way losing a fresh release can. */
-    memcpy(ctx->LatestReport, buf, sizeof(buf));
+    if (!ctx->HaveLatest || !PtpSameContacts(ctx->LatestReport, reports[nr-1]))
+        T650Log(L"ptp frame=%lu tips=%u records=%u button=%u queue=%u",
+                ctx->FrameCount, PtpTips(reports[nr-1]), reports[nr-1][48],
+                Button, ctx->Reports.count);
+    memcpy(ctx->LatestReport, reports[nr-1], PTP_INPUT_REPORT_LEN);
     ctx->HaveLatest = TRUE;
-    ctx->LastFrameTick = GetTickCount();
-    ctx->ContactsDown = (active > 0);
+    ctx->ContactsDown = PtpTips(reports[nr-1]) != 0;
     ctx->LastButton = Button;
-    if (ctx->FifoCount == PTP_FIFO_SIZE) {
-        static ULONG drops;
-        if (++drops % 64 == 1)
-            T650Log(L"fifo overflow - dropping oldest (%lu total)", drops);
-        ctx->FifoHead = (UCHAR)((ctx->FifoHead + 1) & PTP_FIFO_MASK);
-        ctx->FifoCount--;
-    }
-    memcpy(ctx->ReportFifo[(ctx->FifoHead + ctx->FifoCount) & PTP_FIFO_MASK],
-           buf, sizeof(buf));
-    ctx->FifoCount++;
-
-    /* log only state transitions (down/up/count/button) - quiet enough
-     * to keep on always, enough to replay what Windows received */
-    {
-        static UCHAR lastTips, lastCnt, lastBtn;
-        static ULONG  motion;
-        UCHAR tips = 0;
-        int t;
-        for (t = 0; t < PTP_MAX_CONTACTS; t++)
-            if (buf[1 + t * PTP_CONTACT_LEN] & 0x02) tips |= (1 << t);
-        if (tips != lastTips || active != lastCnt || Button != lastBtn) {
-            T650Log(L"tx cnt=%u tips=%02x btn=%u | s0=(%u,%u) s1=(%u,%u)",
-                    active, tips, Button,
-                    (USHORT)(buf[6] | (buf[7] << 8)),
-                    (USHORT)(buf[8] | (buf[9] << 8)),
-                    (USHORT)(buf[15] | (buf[16] << 8)),
-                    (USHORT)(buf[17] | (buf[18] << 8)));
-            lastTips = tips; lastCnt = active; lastBtn = Button;
-            motion = 0;
-        } else if ((++motion % 200) == 1 && tips) {
-            T650Log(L"tx motion cnt=%u tips=%02x", active, tips);
-        }
-    }
+    /* Only actual complete frames refresh the silence deadline. */
+    if (contacts != NULL) ctx->LastFrameTick = now;
     LeaveCriticalSection(&ctx->ReportLock);
 }
 
@@ -303,39 +149,57 @@ DrainManualQueue(_In_ PDEVICE_CONTEXT ctx)
 {
     NTSTATUS status;
     WDFREQUEST req;
-    static ULONG drained;
-
-    for (;;) {
-        EnterCriticalSection(&ctx->ReportLock);
-        if (ctx->FifoCount == 0) {
-            LeaveCriticalSection(&ctx->ReportLock);
-            return;  /* leave reads pending until next frame */
-        }
-        status = WdfIoQueueRetrieveNextRequest(ctx->ManualQueue, &req);
-        if (!NT_SUCCESS(status) || req == NULL) {
-            LeaveCriticalSection(&ctx->ReportLock);
-            return;  /* no pending read; fifo keeps the reports */
-        }
-        status = RequestCopyFromBuffer(
-            req, ctx->ReportFifo[ctx->FifoHead], PTP_INPUT_REPORT_LEN);
-        /* track what Windows actually received: the release watchdog
-         * must gate on the delivered tip state, not on what we last
-         * built - a dropped release otherwise leaves a contact stuck */
-        {
-            UCHAR *rep = ctx->ReportFifo[ctx->FifoHead];
-            UCHAR tips = 0;
-            int t;
-            for (t = 0; t < PTP_MAX_CONTACTS; t++)
-                if (rep[1 + t * PTP_CONTACT_LEN] & 0x02) tips = 1;
-            InterlockedExchange(&ctx->VisibleContactsDown, tips);
-        }
-        ctx->FifoHead = (UCHAR)((ctx->FifoHead + 1) & PTP_FIFO_MASK);
-        ctx->FifoCount--;
+    EnterCriticalSection(&ctx->ReportLock);
+    if (ctx->DrainActive) {
         LeaveCriticalSection(&ctx->ReportLock);
-
-        if (NT_SUCCESS(status) && (++drained % 400) == 1)
-            T650Log(L"report delivered #%lu", drained);
+        return;
+    }
+    ctx->DrainActive = TRUE;
+    for (;;) {
+        PTP_QUEUE_ENTRY *entry;
+        DWORD age, completeStart, completeMs;
+        if (!ctx->Reports.count) {
+            ctx->DrainActive = FALSE;
+            LeaveCriticalSection(&ctx->ReportLock);
+            return;
+        }
+        ctx->LastRetrieveStatus = WdfIoQueueRetrieveNextRequest(ctx->ManualQueue, &req);
+        if (!NT_SUCCESS(ctx->LastRetrieveStatus)) {
+            ctx->DrainActive = FALSE;
+            LeaveCriticalSection(&ctx->ReportLock);
+            return;
+        }
+        entry = ctx->Reports.entries + ctx->Reports.head;
+        status = RequestCopyFromBuffer(req, entry->report, PTP_INPUT_REPORT_LEN);
+        if (NT_SUCCESS(status)) {
+            age = GetTickCount() - entry->tick;
+            if (age > ctx->MaxQueueAge) ctx->MaxQueueAge = age;
+            if (entry->edge || age > 50)
+                T650Log(L"deliver seq=%lu tips=%u records=%u button=%u age=%lums queue=%u",
+                        ctx->DeliveredCount + 1, PtpTips(entry->report),
+                        entry->report[48], entry->report[49], age, ctx->Reports.count);
+            memcpy(ctx->DeliveredReport, entry->report, PTP_INPUT_REPORT_LEN);
+            ctx->VisibleContactsDown = PtpTips(entry->report) != 0;
+            ctx->DeliveredCount++;
+            ctx->Reports.head = (ctx->Reports.head + 1) % CORE_QUEUE_SIZE;
+            ctx->Reports.count--;
+        }
+        completeStart = GetTickCount();
+        ctx->CompletionStartTick = completeStart;
+        ctx->CompletionActive = TRUE;
+        LeaveCriticalSection(&ctx->ReportLock);
+        /* Exactly one drainer owns completion order. No state lock is
+         * held across WDF completion or a reentrant READ_REPORT. */
         WdfRequestComplete(req, status);
+        completeMs = GetTickCount() - completeStart;
+        EnterCriticalSection(&ctx->ReportLock);
+        ctx->CompletionActive = FALSE;
+        ctx->LastCompletionTick = GetTickCount();
+        if (completeMs > ctx->MaxCompletionMs) ctx->MaxCompletionMs = completeMs;
+        if (completeMs >= 50)
+            T650Log(L"read completion blocked %lums seq=%lu reads=%lu queue=%u thread=%lu",
+                    completeMs, ctx->DeliveredCount, ctx->ReadRequests,
+                    ctx->Reports.count, GetCurrentThreadId());
     }
 }
 
@@ -349,10 +213,7 @@ OnFrameCb(_In_ PVOID Context,
           _In_ UCHAR Count, _In_ UCHAR Button)
 {
     PDEVICE_CONTEXT ctx = (PDEVICE_CONTEXT)Context;
-    static ULONG frames;
-    if (Count && (frames++ % 120) == 0)
-        T650Log(L"frame #%lu contacts=%u x=%u y=%u btn=%u", frames,
-                Count, Contacts[0].X, Contacts[0].Y, Button);
+    ctx->FrameCount++;
     BuildPtpReport(ctx, Contacts, Count, Button);
     DrainManualQueue(ctx);
 }
@@ -363,30 +224,45 @@ OnStateCb(_In_ PVOID Context, _In_ BOOLEAN Connected)
     PDEVICE_CONTEXT ctx = (PDEVICE_CONTEXT)Context;
     InterlockedExchange(&ctx->Connected, Connected ? 1 : 0);
     InterlockedExchange(&ctx->Streaming, Connected ? 1 : 0);
+    if (!Connected) {
+        /* Emit tip-up for the OLD IDs before resetting their ownership. */
+        BuildPtpReport(ctx, NULL, 0, 0);
+        DrainManualQueue(ctx);
+    }
+
 }
 
-/* The T650 stops sending packets when the last finger lifts, so the
- * final all-up report must be synthesized on stream silence, otherwise
- * Windows sees a contact stuck down forever. When the stream goes quiet
- * while contacts are down, emit empty frames until every slot is up. */
+/* A complete empty device frame is authoritative. Silence alone does
+ * not declare a lift after 25ms: it is a transport timeout, logged as
+ * such, with no motion extrapolation while waiting. */
 static DWORD WINAPI
 ReportWatchdog(_In_ PVOID arg)
 {
     PDEVICE_CONTEXT ctx = (PDEVICE_CONTEXT)arg;
-    while (WaitForSingleObject(ctx->WatchdogStop, 15) == WAIT_TIMEOUT) {
-        /* gate on the last DELIVERED tip state: if a release report
-         * was ever lost before delivery, Windows still sees a contact
-         * down and only this watchdog can synthesize the all-up */
-        if (ctx->Streaming && ctx->VisibleContactsDown &&
-            GetTickCount() - ctx->LastFrameTick > 25) {
-            /* a multi-packet frame whose eof got lost keeps contacts
-             * pending in the engine; deliver that partial frame first
-             * so it is not mistaken for a lift */
-            if (ctx->Engine && HidppEngineFlushStaleFrame(ctx->Engine, 15))
-                continue;
-            BuildPtpReport(ctx, NULL, 0, ctx->LastButton);
-            DrainManualQueue(ctx);
+    while (WaitForSingleObject(ctx->WatchdogStop, 10) == WAIT_TIMEOUT) {
+        DWORD now = GetTickCount();
+        EnterCriticalSection(&ctx->ReportLock);
+        if (ctx->Reports.count &&
+            now - ctx->Reports.entries[ctx->Reports.head].tick >= 100 &&
+            now - ctx->LastStallLogTick >= 250) {
+            ULONG pending = 0, owned = 0;
+            WDF_IO_QUEUE_STATE queueState = WdfIoQueueGetState(ctx->ManualQueue, &pending, &owned);
+            ctx->LastStallLogTick = now;
+            T650Log(L"read stall age=%lums reports=%u drain=%u completing=%u completeAge=%lums readAge=%lums reads=%lu done=%lu retrieve=0x%08x pending=%lu owned=%lu state=0x%x",
+                    now - ctx->Reports.entries[ctx->Reports.head].tick,
+                    ctx->Reports.count, ctx->DrainActive, ctx->CompletionActive,
+                    ctx->CompletionActive ? now - ctx->CompletionStartTick : 0,
+                    now - ctx->LastReadTick, ctx->ReadRequests, ctx->DeliveredCount,
+                    ctx->LastRetrieveStatus, pending, owned, queueState);
         }
+        if (ctx->Streaming && (ctx->ContactsDown || ctx->LastButton) &&
+            GetTickCount() - ctx->LastFrameTick >= 250) {
+            T650Log(L"transport timeout after %lums: releasing contacts/button",
+                    GetTickCount() - ctx->LastFrameTick);
+            BuildPtpReport(ctx, NULL, 0, 0);
+        }
+        LeaveCriticalSection(&ctx->ReportLock);
+        DrainManualQueue(ctx);
     }
     return 0;
 }
@@ -401,13 +277,21 @@ FillVendorStatus(_In_ PDEVICE_CONTEXT ctx, _Out_writes_(64) UCHAR *buf)
     memset(buf, 0, 64);
     buf[0] = RID_VENDOR;
     buf[1] = (UCHAR)ctx->Connected;      /* 0/1 */
-    buf[2] = 0x02;                       /* state: 2 = streaming-ready */
+    buf[2] = ctx->Streaming ? 0x02 : 0;
     memcpy(buf + 4, "T650PTP", 7);
+    buf[12] = 30;
     /* [16..47] = active receiver instance key (UTF-16), e.g.
      * "7&2641d9f8&1" - lets the installer find WHICH Unifying dongle
      * owns the T650 so only that one's cooked interface is disabled */
     if (ctx->Engine)
         HidppEngineActiveReceiverKey(ctx->Engine, (WCHAR *)(buf + 16), 16);
+    EnterCriticalSection(&ctx->ReportLock);
+    memcpy(buf + 48, &ctx->DeliveredCount, 4);
+    buf[52] = (UCHAR)ctx->Reports.count;
+    buf[54] = (UCHAR)ctx->Reports.highWater;
+    memcpy(buf + 56, &ctx->Reports.coalesced, 4);
+    memcpy(buf + 60, &ctx->MaxQueueAge, 4);
+    LeaveCriticalSection(&ctx->ReportLock);
 }
 
 /* PTP HQA certification blob - required by Windows to grant the device
@@ -511,13 +395,10 @@ HandleSetFeature(_In_ PDEVICE_CONTEXT ctx, _In_ HID_XFER_PACKET *pkt)
             memcpy(ctx->LatestReport, pkt->reportBuffer + 2,
                    PTP_INPUT_REPORT_LEN);
             ctx->HaveLatest = TRUE;
-            if (ctx->FifoCount == PTP_FIFO_SIZE) {
-                ctx->FifoHead = (UCHAR)((ctx->FifoHead + 1) & PTP_FIFO_MASK);
-                ctx->FifoCount--;
+            if (!PtpQueuePush(&ctx->Reports, pkt->reportBuffer + 2, GetTickCount())) {
+                LeaveCriticalSection(&ctx->ReportLock);
+                return STATUS_DEVICE_BUSY;
             }
-            memcpy(ctx->ReportFifo[(ctx->FifoHead + ctx->FifoCount) & PTP_FIFO_MASK],
-                   pkt->reportBuffer + 2, PTP_INPUT_REPORT_LEN);
-            ctx->FifoCount++;
             LeaveCriticalSection(&ctx->ReportLock);
             DrainManualQueue(ctx);
             return STATUS_SUCCESS;
@@ -552,7 +433,7 @@ EvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attr, DEVICE_CONTEXT);
-    attr.EvtCleanupCallback = NULL;
+    attr.EvtCleanupCallback = EvtDeviceCleanup;
     status = WdfDeviceCreate(&DeviceInit, &attr, &device);
     if (!NT_SUCCESS(status))
         return status;
@@ -611,7 +492,7 @@ EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Target)
     if (ctx->WatchdogStop) {
         SetEvent(ctx->WatchdogStop);
         if (ctx->Watchdog) {
-            WaitForSingleObject(ctx->Watchdog, 2000);
+            WaitForSingleObject(ctx->Watchdog, INFINITE);
             CloseHandle(ctx->Watchdog);
             ctx->Watchdog = NULL;
         }
@@ -619,10 +500,25 @@ EvtDeviceD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Target)
     }
     WdfIoQueuePurge(ctx->ManualQueue, WDF_NO_EVENT_CALLBACK, NULL);
     EnterCriticalSection(&ctx->ReportLock);
-    ctx->FifoHead = ctx->FifoCount = 0;
+    ctx->Reports.head = ctx->Reports.count = 0;
+    ctx->Reports.havePrevious = 0;
     ctx->HaveLatest = FALSE;
     LeaveCriticalSection(&ctx->ReportLock);
     return STATUS_SUCCESS;
+}
+
+VOID
+EvtDeviceCleanup(_In_ WDFOBJECT Object)
+{
+    PDEVICE_CONTEXT ctx = GetDeviceContext((WDFDEVICE)Object);
+    if (ctx->WatchdogStop) SetEvent(ctx->WatchdogStop);
+    if (ctx->Watchdog) {
+        WaitForSingleObject(ctx->Watchdog, INFINITE);
+        CloseHandle(ctx->Watchdog);
+    }
+    if (ctx->Engine) HidppEngineDestroy(ctx->Engine);
+    if (ctx->WatchdogStop) CloseHandle(ctx->WatchdogStop);
+    DeleteCriticalSection(&ctx->ReportLock);
 }
 
 VOID
@@ -730,8 +626,18 @@ EvtIoDeviceControl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request,
     }
 
     case IOCTL_HID_READ_REPORT:              /* METHOD_NEITHER */
+        EnterCriticalSection(&ctx->ReportLock);
+        if (ctx->LastReadTick && ctx->Reports.count && GetTickCount() - ctx->LastReadTick >= 50)
+            T650Log(L"read demand resumed after %lums reports=%u reads=%lu done=%lu",
+                    GetTickCount() - ctx->LastReadTick, ctx->Reports.count,
+                    ctx->ReadRequests, ctx->DeliveredCount);
+        ctx->LastReadTick = GetTickCount();
+        ctx->ReadRequests++;
+        LeaveCriticalSection(&ctx->ReportLock);
         status = WdfRequestForwardToIoQueue(Request, ctx->ManualQueue);
+        if (!NT_SUCCESS(status)) T650Log(L"read forward failure 0x%08x", status);
         completeRequest = !NT_SUCCESS(status);
+        if (NT_SUCCESS(status)) DrainManualQueue(ctx);
         break;
 
     case IOCTL_HID_WRITE_REPORT:             /* METHOD_NEITHER */
